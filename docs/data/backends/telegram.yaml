@@ -1,0 +1,23 @@
+backend: telegram
+name: Telegram
+tier: Tier 3
+maintainers: Community
+features_score: 3
+integration_tests: TBD
+data_integrity: None
+performance: Medium
+adoption: New
+docs: Full
+security: Medium
+virtual: false
+remote: 'TestTelegram:'
+features:
+- BucketBased
+- BucketBasedRootOK
+- Copy
+- ListR
+- Purge
+- PutStream
+- ReadMimeType
+hashes: []
+precision: 1000000000
