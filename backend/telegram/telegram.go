@@ -15,6 +15,7 @@ import (
 	"io"
 	"path"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/gotd/td/crypto"
@@ -121,13 +122,34 @@ type Fs struct {
 
 // Object describes a telegram file
 type Object struct {
-	fs       *Fs       // what this object is part of
-	remote   string    // The remote path
-	size     int64     // size of the object
-	modTime  time.Time // modification time of the object
+	fs        *Fs       // what this object is part of
+	remote    string    // The remote path
+	size      int64     // size of the object
+	modTime   time.Time // modification time of the object
 	mimeType  string    // MIME type of the object
 	sha256sum string    // SHA-256 hash if available
 	msgID     int       // Telegram message ID containing this file
+}
+
+// telegramReader is an io.ReadCloser returned by Object.Open() that also
+// implements fs.RangeSeeker. Implementing RangeSeeker allows the VFS
+// chunkedreader (fs/chunkedreader/sequential.go) to reposition the stream
+// in-place without calling Object.Open() again — avoiding the extra
+// MessagesGetMessages round-trip on every seek. This makes random-access
+// workloads like video timeline scrubbing efficient.
+type telegramReader struct {
+	ctx context.Context // base context (from Open caller)
+	o   *Object
+	doc *tg.Document // document ref fetched once in Open(), reused across seeks
+
+	mu     sync.Mutex         // protects all mutable fields below
+	cancel context.CancelFunc // cancels the current download goroutine; never nil after startDownload
+	pr     *io.PipeReader     // read end of the active download pipe; nil when not yet started / after seek
+	pw     *io.PipeWriter     // write end; kept to allow closing from RangeSeek/Close
+	closed bool               // true after Close() is called
+
+	offset int64 // logical byte offset the next download will start from
+	limit  int64 // bytes remaining to deliver to the caller; -1 = until EOF
 }
 
 // ------------------------------------------------------------
@@ -1076,15 +1098,285 @@ func (o *Object) SetModTime(ctx context.Context, modTime time.Time) error {
 	})
 }
 
-// Open an object for read
+// startDownload launches a new UploadGetFile goroutine for the current
+// tr.offset and tr.limit values. It must be called with tr.mu held.
+//
+// Any previously running goroutine must have already been stopped (via
+// cancel()) and its pipe drained / closed before calling startDownload.
+//
+// Telegram API constraints handled here:
+//   - upload.getFile requires the Offset to be a multiple of 4 KB.
+//   - A single request must not cross a 1 MB internal storage boundary;
+//     the Limit is therefore clamped to the remainder of the current 1 MB
+//     block on every iteration.
+func (tr *telegramReader) startDownload() {
+	offset := tr.offset
+	limit := tr.limit
+
+	// 4 KB alignment: round offset down; remember how many leading bytes
+	// we must discard from the first chunk ("padding").
+	alignedOffset := (offset / 4096) * 4096
+	padding := offset - alignedOffset
+
+	fs.Debugf(tr.o, "telegramReader.startDownload: offset=%d, limit=%d, alignedOffset=%d, padding=%d",
+		offset, limit, alignedOffset, padding)
+
+	inputLocation := &tg.InputDocumentFileLocation{
+		ID:            tr.doc.ID,
+		AccessHash:    tr.doc.AccessHash,
+		FileReference: tr.doc.FileReference,
+	}
+
+	// Create a child context so this goroutine can be cancelled independently.
+	dlCtx, cancel := context.WithCancel(tr.ctx)
+	tr.cancel = cancel
+
+	pr, pw := io.Pipe()
+	tr.pr = pr
+	tr.pw = pw
+
+	go func() {
+		defer pw.Close()
+		var written int64
+
+		req := &tg.UploadGetFileRequest{
+			Location: inputLocation,
+			Offset:   alignedOffset,
+			Precise:  true, // only requires 4 KB alignment, not the default 1 MB
+		}
+
+		for {
+			// Check for cancellation before issuing the next RPC call.
+			select {
+			case <-dlCtx.Done():
+				pw.CloseWithError(dlCtx.Err())
+				return
+			default:
+			}
+
+			// Clamp the request limit so it does not cross the next 1 MB boundary.
+			// Telegram enforces that a single upload.getFile call stays within the
+			// same 1 MB storage block.
+			const maxChunkSize = 1024 * 1024
+			req.Limit = maxChunkSize - int(req.Offset%maxChunkSize)
+
+			var chunk tg.UploadFileClass
+			err := tr.o.fs.pacer.Call(func() (bool, error) {
+				var err error
+				fs.Debugf(tr.o, "telegramReader: downloading chunk offset=%d limit=%d", req.Offset, req.Limit)
+				chunk, err = tr.o.fs.tgClient.UploadGetFile(dlCtx, req)
+				if err != nil {
+					fs.Debugf(tr.o, "telegramReader: chunk download failed: %v", err)
+					return shouldRetry(err), err
+				}
+				return false, nil
+			})
+			if err != nil {
+				pw.CloseWithError(err)
+				return
+			}
+
+			fileChunk, ok := chunk.(*tg.UploadFile)
+			if !ok {
+				pw.CloseWithError(errors.New("unexpected chunk type from UploadGetFile"))
+				return
+			}
+
+			data := fileChunk.Bytes
+			fs.Debugf(tr.o, "telegramReader: received %d bytes (tgOffset=%d)", len(data), req.Offset)
+
+			// Advance Telegram offset by the actual number of raw bytes received,
+			// BEFORE we trim padding or apply the caller's limit.
+			req.Offset += int64(len(data))
+
+			// Discard leading padding bytes produced by 4 KB downward alignment.
+			if padding > 0 {
+				if int64(len(data)) <= padding {
+					// Entire chunk is padding; discard and keep going.
+					padding -= int64(len(data))
+					continue
+				}
+				data = data[padding:]
+				padding = 0
+			}
+
+			// Clamp to the caller's requested limit.
+			if limit > 0 && written+int64(len(data)) > limit {
+				data = data[:limit-written]
+			}
+
+			if len(data) == 0 {
+				// If Telegram returned an empty chunk it means EOF.
+				if len(fileChunk.Bytes) == 0 {
+					fs.Debugf(tr.o, "telegramReader: empty chunk — EOF")
+					break
+				}
+				// Non-empty raw chunk was fully consumed as padding; continue.
+				continue
+			}
+
+			n, err := pw.Write(data)
+			if err != nil {
+				// The reader end was closed (e.g. by RangeSeek or Close).
+				fs.Debugf(tr.o, "telegramReader: pipe write failed: %v", err)
+				return
+			}
+
+			written += int64(n)
+			fs.Debugf(tr.o, "telegramReader: wrote %d bytes (total=%d)", n, written)
+
+			if limit > 0 && written >= limit {
+				fs.Debugf(tr.o, "telegramReader: limit reached (%d)", limit)
+				break
+			}
+
+			// A short chunk means the server has no more data (EOF).
+			if len(fileChunk.Bytes) < req.Limit {
+				fs.Debugf(tr.o, "telegramReader: short chunk (%d < %d) — EOF", len(fileChunk.Bytes), req.Limit)
+				break
+			}
+		}
+	}()
+}
+
+// stopDownload cancels the running download goroutine and closes both ends of
+// the pipe so the goroutine unblocks if it is currently blocked on pw.Write.
+// Must be called with tr.mu held.
+func (tr *telegramReader) stopDownload() {
+	if tr.cancel != nil {
+		tr.cancel()
+		tr.cancel = nil
+	}
+	if tr.pw != nil {
+		_ = tr.pw.CloseWithError(context.Canceled)
+		tr.pw = nil
+	}
+	if tr.pr != nil {
+		_ = tr.pr.CloseWithError(context.Canceled)
+		tr.pr = nil
+	}
+}
+
+// Read implements io.Reader. It starts the download lazily on the first call
+// after Open or RangeSeek, then delegates directly to the pipe reader.
+func (tr *telegramReader) Read(p []byte) (int, error) {
+	tr.mu.Lock()
+	if tr.closed {
+		tr.mu.Unlock()
+		return 0, errors.New("telegramReader: read on closed reader")
+	}
+	if tr.pr == nil {
+		// Lazy start: first Read after Open or RangeSeek.
+		tr.startDownload()
+	}
+	pr := tr.pr
+	tr.mu.Unlock()
+
+	// Read outside the lock so the download goroutine can make progress.
+	return pr.Read(p)
+}
+
+// Close implements io.Closer. It stops any running download goroutine and
+// frees associated resources.
+func (tr *telegramReader) Close() error {
+	tr.mu.Lock()
+	defer tr.mu.Unlock()
+
+	if tr.closed {
+		return nil
+	}
+	tr.closed = true
+	tr.stopDownload()
+	return nil
+}
+
+// RangeSeek implements fs.RangeSeeker. It allows the VFS chunkedreader to
+// reposition the stream without calling Object.Open() again, avoiding the
+// MessagesGetMessages round-trip on every seek.
+//
+// whence must be io.SeekStart; io.SeekCurrent and io.SeekEnd are supported
+// when the object size is known. A length of < 0 means "read until EOF".
+func (tr *telegramReader) RangeSeek(ctx context.Context, offset int64, whence int, length int64) (int64, error) {
+	tr.mu.Lock()
+	defer tr.mu.Unlock()
+
+	if tr.closed {
+		return 0, errors.New("telegramReader: RangeSeek on closed reader")
+	}
+
+	size := tr.o.size
+
+	// Resolve absolute position.
+	var absOffset int64
+	switch whence {
+	case io.SeekStart:
+		absOffset = offset
+	case io.SeekCurrent:
+		absOffset = tr.offset + offset
+	case io.SeekEnd:
+		if size < 0 {
+			return 0, errors.New("telegramReader: SeekEnd not supported for unknown-size object")
+		}
+		absOffset = size + offset
+	default:
+		return 0, fmt.Errorf("telegramReader: invalid whence value %d", whence)
+	}
+
+	if absOffset < 0 {
+		return 0, fmt.Errorf("telegramReader: seek to negative offset %d", absOffset)
+	}
+	if size >= 0 && absOffset > size {
+		absOffset = size
+	}
+
+	fs.Debugf(tr.o, "telegramReader.RangeSeek: offset=%d whence=%d length=%d → absOffset=%d",
+		offset, whence, length, absOffset)
+
+	// Cancel the current download goroutine immediately.
+	tr.stopDownload()
+
+	// Update state; the new download goroutine will be started lazily on the
+	// next Read call (matching the pattern used by chunkedreader/sequential.go).
+	tr.offset = absOffset
+	tr.limit = length
+
+	return absOffset, nil
+}
+
+// Open an object for read.
+//
+// The returned io.ReadCloser also implements fs.RangeSeeker so that the VFS
+// chunkedreader can seek within the stream without reopening it.
 func (o *Object) Open(ctx context.Context, options ...fs.OpenOption) (io.ReadCloser, error) {
 	if o.msgID == 0 {
 		return nil, errors.New("can't open: object not fully initialized")
 	}
 
-	// Get the message to extract the document
-	var doc *tg.Document
+	// Normalise RangeOption/SeekOption values:
+	//   • converts end-relative ranges (Start < 0) to absolute byte offsets
+	//   • replaces out-of-bounds ranges with NullOption on zero-size objects
+	fs.FixRangeOption(options, o.size)
 
+	// Parse the (now-normalised) options.
+	var offset, limit int64 = 0, -1
+	for _, option := range options {
+		switch op := option.(type) {
+		case *fs.RangeOption:
+			offset, limit = op.Decode(o.size)
+		case *fs.SeekOption:
+			offset = op.Offset
+		default:
+			if option.Mandatory() {
+				fs.Logf(o, "Unsupported mandatory option: %v", option)
+			}
+		}
+	}
+
+	fs.Debugf(o, "Open: offset=%d, limit=%d", offset, limit)
+
+	// Fetch the document reference once; it is cached in telegramReader and
+	// reused across all subsequent RangeSeek calls without extra RTTs.
+	var doc *tg.Document
 	err := o.fs.pacer.Call(func() (bool, error) {
 		msgs, err := o.fs.tgClient.MessagesGetMessages(ctx, []tg.InputMessageClass{&tg.InputMessageID{ID: o.msgID}})
 		if err != nil {
@@ -1100,7 +1392,7 @@ func (o *Object) Open(ctx context.Context, options ...fs.OpenOption) (io.ReadClo
 		case *tg.MessagesChannelMessages:
 			messages = result.Messages
 		default:
-			return false, errors.New("unexpected response type")
+			return false, errors.New("unexpected MessagesGetMessages response type")
 		}
 
 		for _, msg := range messages {
@@ -1108,22 +1400,18 @@ func (o *Object) Open(ctx context.Context, options ...fs.OpenOption) (io.ReadClo
 			if !ok {
 				continue
 			}
-
 			media, ok := m.GetMedia()
 			if !ok {
 				continue
 			}
-
 			mediaDoc, ok := media.(*tg.MessageMediaDocument)
 			if !ok {
 				continue
 			}
-
 			d, ok := mediaDoc.Document.(*tg.Document)
 			if !ok {
 				continue
 			}
-
 			doc = d
 			return false, nil
 		}
@@ -1134,135 +1422,16 @@ func (o *Object) Open(ctx context.Context, options ...fs.OpenOption) (io.ReadClo
 		return nil, err
 	}
 
-	// Handle range requests
-	var offset, limit int64
-	for _, option := range options {
-		switch op := option.(type) {
-		case *fs.RangeOption:
-			offset = op.Start
-			if op.End >= 0 {
-				limit = op.End - op.Start + 1
-			}
-		case *fs.SeekOption:
-			offset = op.Offset
-		}
+	tr := &telegramReader{
+		ctx:    ctx,
+		o:      o,
+		doc:    doc,
+		offset: offset,
+		limit:  limit,
 	}
-
-	// Telegram's upload.getFile requires offset and limit to be multiples of 4KB.
-	alignedOffset := (offset / 4096) * 4096
-	padding := offset - alignedOffset
-
-	fs.Debugf(o, "Open: offset=%d, limit=%d, alignedOffset=%d, padding=%d", offset, limit, alignedOffset, padding)
-
-	// Create input file location for download
-	inputLocation := &tg.InputDocumentFileLocation{
-		ID:            doc.ID,
-		AccessHash:    doc.AccessHash,
-		FileReference: doc.FileReference,
-	}
-
-	pr, pw := io.Pipe()
-
-	go func() {
-		defer pw.Close()
-		var written int64
-
-		// We use UploadGetFile directly to support ranges/offsets
-		req := &tg.UploadGetFileRequest{
-			Location: inputLocation,
-			Offset:   alignedOffset,
-			Precise:  true, // Relax server-side checks to only require 4KB alignment
-		}
-
-		for {
-			// Telegram stores files in 1MB chunks internally and enforces that a single
-			// request CANNOT cross a 1MB boundary. Since rclone makes random range seeks
-			// to arbitrary 4KB-aligned offsets, we must clamp the Limit so it doesn't
-			// extend past the next 1MB boundary.
-			const maxChunkSize = 1024 * 1024
-			req.Limit = maxChunkSize - int(req.Offset%maxChunkSize)
-
-			var chunk tg.UploadFileClass
-			err := o.fs.pacer.Call(func() (bool, error) {
-				var err error
-				fs.Debugf(o, "Downloading chunk: offset=%d, limit=%d, precise=%v", req.Offset, req.Limit, req.Precise)
-				chunk, err = o.fs.tgClient.UploadGetFile(ctx, req)
-				if err != nil {
-					fs.Debugf(o, "Download chunk failed: %v", err)
-					return shouldRetry(err), err
-				}
-				return false, nil
-			})
-
-			if err != nil {
-				pw.CloseWithError(err)
-				return
-			}
-
-			fileChunk, ok := chunk.(*tg.UploadFile)
-			if !ok {
-				pw.CloseWithError(errors.New("unexpected chunk type"))
-				return
-			}
-
-			bytes := fileChunk.Bytes
-			fs.Debugf(o, "Received %d bytes from Telegram (offset=%d)", len(bytes), req.Offset)
-			
-			// Increment Telegram offset by the actual amount received BEFORE trimming
-			req.Offset += int64(len(bytes))
-
-			// Handle initial padding (rounding down the offset)
-			if padding > 0 {
-				fs.Debugf(o, "Handling padding: received=%d, padding=%d", len(bytes), padding)
-				if int64(len(bytes)) <= padding {
-					padding -= int64(len(bytes))
-					fs.Debugf(o, "Padding fully consumes chunk. Remaining padding=%d", padding)
-					continue
-				}
-				bytes = bytes[padding:]
-				fs.Debugf(o, "Padding partially consumes chunk. Remaining bytes=%d", len(bytes))
-				padding = 0
-			}
-
-			// Adjust bytes exactly to limit if set
-			if limit > 0 && written+int64(len(bytes)) > limit {
-				bytes = bytes[:limit-written]
-			}
-
-			if len(bytes) == 0 {
-				// We might have more if we just skipped padding and len(bytes) == padding
-				// but req.Offset was incremented.
-				// If the chunk from Telegram was empty, we are done.
-				if len(fileChunk.Bytes) == 0 {
-					fs.Debugf(o, "Breaking download loop: received empty chunk from Telegram")
-					break
-				}
-				continue
-			}
-
-			n, err := pw.Write(bytes)
-			if err != nil {
-				fs.Debugf(o, "Pipe write failed: %v", err)
-				return
-			}
-
-			written += int64(n)
-			fs.Debugf(o, "Wrote %d bytes to pipe (total written=%d)", n, written)
-
-			if limit > 0 && written >= limit {
-				fs.Debugf(o, "Breaking download loop: reached limit (written=%d, limit=%d)", written, limit)
-				break
-			}
-			
-			// If we received less than we asked for, it's the end of the file
-			if len(fileChunk.Bytes) < req.Limit {
-				fs.Debugf(o, "Breaking download loop: received less than requested (received=%d, requested=%d)", len(fileChunk.Bytes), req.Limit)
-				break
-			}
-		}
-	}()
-
-	return pr, nil
+	// pr is intentionally left nil here; startDownload is called lazily on
+	// the first Read (or can be triggered immediately by the caller via Open).
+	return tr, nil
 }
 
 // Update the object with the contents of the io.Reader, modTime and size
@@ -1520,4 +1689,10 @@ var (
 	_ fs.Object      = &Object{}
 	_ fs.MimeTyper   = &Object{}
 	_ fs.IDer        = &Object{}
+
+	// telegramReader must satisfy io.ReadCloser and fs.RangeSeeker so that the
+	// VFS chunkedreader (fs/chunkedreader/sequential.go) can call RangeSeek
+	// directly instead of reopening the object on every seek.
+	_ io.ReadCloser  = &telegramReader{}
+	_ fs.RangeSeeker = &telegramReader{}
 )
