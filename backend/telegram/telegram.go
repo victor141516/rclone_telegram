@@ -90,6 +90,12 @@ func init() {
 				Advanced: true,
 			},
 			{
+				Name:     "no_metadata",
+				Help:     "Disable rclone metadata in message captions.\n\nFiles will be listed by their Telegram filename. Directories are not supported in this mode.",
+				Default:  false,
+				Advanced: true,
+			},
+			{
 				Name:     config.ConfigEncoding,
 				Help:     config.ConfigEncodingHelp,
 				Advanced: true,
@@ -111,6 +117,7 @@ type Options struct {
 	ChunkSize fs.SizeSuffix        `config:"chunk_size"`
 	Enc       encoder.MultiEncoder `config:"encoding"`
 	ChatID    string               `config:"chat_id"`
+	NoMetadata bool                `config:"no_metadata"`
 }
 
 // Fs represents a remote telegram server (using Saved Messages)
@@ -424,7 +431,7 @@ func Config(ctx context.Context, name string, m configmap.Mapper, config fs.Conf
 			}
 			if state == "done" {
 				fs.Infof(nil, "Authenticated successfully")
-				return nil, nil // Done
+				return fs.ConfigGoto("chat_menu")
 			}
 			return nil, fmt.Errorf("unexpected state %q", state)
 		}
@@ -443,12 +450,148 @@ func Config(ctx context.Context, name string, m configmap.Mapper, config fs.Conf
 		case state := <-configStateCh:
 			if state == "done" {
 				fs.Infof(nil, "Authenticated successfully with 2FA")
-				return nil, nil // Done
+				return fs.ConfigGoto("chat_menu")
 			}
 			return nil, fmt.Errorf("unexpected state %q", state)
 		}
 
-	}
+	case "chat_menu":
+		return fs.ConfigChooseExclusiveFixed("chat_mode", "config_chat_mode", "How would you like to select the Chat ID?", []fs.OptionExample{
+			{Value: "manual", Help: "Enter Chat ID or username manually"},
+			{Value: "search", Help: "Search for a group/channel by title"},
+			{Value: "browse", Help: "Browse all active groups and channels"},
+		})
+
+	case "chat_manual":
+		return fs.ConfigInput("chat_id", "config_chat_id", "Enter Telegram Chat ID or Username (e.g. -100... or @my_channel):")
+
+	case "chat_search":
+		return fs.ConfigInput("chat_search_results", "config_chat_search", "Enter search term (title or username):")
+
+	case "chat_browse", "chat_search_results":
+		searchQuery := ""
+		if config.State == "chat_search_results" {
+			searchQuery = config.Result
+		}
+
+		choices := []fs.OptionExample{}
+		errCh := make(chan error, 1)
+
+		go func() {
+			err := client.Run(ctx, func(cCtx context.Context) error {
+				api := client.API()
+				res, err := api.MessagesGetDialogs(cCtx, &tg.MessagesGetDialogsRequest{
+					Limit:      100,
+					OffsetPeer: &tg.InputPeerEmpty{},
+				})
+				if err != nil {
+					return err
+				}
+
+				var chats []tg.ChatClass
+				var users []tg.UserClass
+
+				switch r := res.(type) {
+				case *tg.MessagesDialogs:
+					chats = r.Chats
+					users = r.Users
+				case *tg.MessagesDialogsSlice:
+					chats = r.Chats
+					users = r.Users
+				}
+
+				searchLower := strings.ToLower(searchQuery)
+
+				// Add "Saved Messages" as first option if no search
+				if searchQuery == "" {
+					choices = append(choices, fs.OptionExample{Value: "self", Help: "Saved Messages (Default)"})
+				}
+
+				for _, c := range chats {
+					var title, username string
+					var id int64
+					switch chat := c.(type) {
+					case *tg.Chat:
+						title = chat.Title
+						id = chat.ID
+					case *tg.Channel:
+						title = chat.Title
+						id = chat.ID
+						username = chat.Username
+					}
+
+					if title == "" {
+						continue
+					}
+
+					if searchQuery != "" {
+						if !strings.Contains(strings.ToLower(title), searchLower) &&
+							!strings.Contains(strings.ToLower(username), searchLower) {
+							continue
+						}
+					}
+
+					help := fmt.Sprintf("%s (ID: %d)", title, id)
+					if username != "" {
+						help += fmt.Sprintf(" [@%s]", username)
+					}
+					choices = append(choices, fs.OptionExample{Value: fmt.Sprintf("%d", id), Help: help})
+				}
+
+				for _, u := range users {
+					if user, ok := u.(*tg.User); ok {
+						if user.Self {
+							continue
+						}
+						name := fmt.Sprintf("%s %s", user.FirstName, user.LastName)
+						if searchQuery != "" {
+							if !strings.Contains(strings.ToLower(name), searchLower) &&
+								!strings.Contains(strings.ToLower(user.Username), searchLower) {
+								continue
+							}
+						}
+						help := fmt.Sprintf("User: %s (ID: %d)", name, user.ID)
+						if user.Username != "" {
+							help += fmt.Sprintf(" [@%s]", user.Username)
+						}
+						choices = append(choices, fs.OptionExample{Value: fmt.Sprintf("%d", user.ID), Help: help})
+					}
+				}
+
+				return nil
+			})
+			errCh <- err
+		}()
+
+		if err := <-errCh; err != nil {
+			return nil, fmt.Errorf("failed to fetch chats: %w", err)
+		}
+
+		if len(choices) == 0 {
+			return fs.ConfigConfirm("chat_menu", true, "config_chat_retry", "No matching chats found. Try again?")
+		}
+
+		return fs.ConfigChooseExclusiveFixed("chat_id", "config_chat_select", "Select the chat to use:", choices)
+
+	case "chat_id":
+		val := config.Result
+		if val == "self" {
+			val = ""
+		}
+		m.Set("chat_id", val)
+		return nil, nil // Done
+
+	case "chat_mode":
+		switch config.Result {
+		case "manual":
+			return fs.ConfigGoto("chat_manual")
+		case "search":
+			return fs.ConfigGoto("chat_search")
+		case "browse":
+			return fs.ConfigGoto("chat_browse")
+		}
+		return fs.ConfigGoto("chat_menu")
+}
 
 	return nil, fmt.Errorf("unknown state %q", config.State)
 }
@@ -645,6 +788,48 @@ func (f *Fs) resolvePeer(ctx context.Context) error {
 	})
 }
 
+// getMessages retrieves messages by ID, handling both regular and channel peers
+func (f *Fs) getMessages(ctx context.Context, ids []int) (tg.MessagesMessagesClass, error) {
+	inputMessages := make([]tg.InputMessageClass, len(ids))
+	for i, id := range ids {
+		inputMessages[i] = &tg.InputMessageID{ID: id}
+	}
+
+	switch p := f.peer.(type) {
+	case *tg.InputPeerChannel:
+		return f.tgClient.ChannelsGetMessages(ctx, &tg.ChannelsGetMessagesRequest{
+			Channel: &tg.InputChannel{
+				ChannelID:  p.ChannelID,
+				AccessHash: p.AccessHash,
+			},
+			ID: inputMessages,
+		})
+	default:
+		return f.tgClient.MessagesGetMessages(ctx, inputMessages)
+	}
+}
+
+// deleteMessages deletes messages by ID, handling both regular and channel peers
+func (f *Fs) deleteMessages(ctx context.Context, ids []int) error {
+	switch p := f.peer.(type) {
+	case *tg.InputPeerChannel:
+		_, err := f.tgClient.ChannelsDeleteMessages(ctx, &tg.ChannelsDeleteMessagesRequest{
+			Channel: &tg.InputChannel{
+				ChannelID:  p.ChannelID,
+				AccessHash: p.AccessHash,
+			},
+			ID: ids,
+		})
+		return err
+	default:
+		_, err := f.tgClient.MessagesDeleteMessages(ctx, &tg.MessagesDeleteMessagesRequest{
+			ID:     ids,
+			Revoke: true,
+		})
+		return err
+	}
+}
+
 // Features returns the optional features of this Fs
 func (f *Fs) Features() *fs.Features {
 	return f.features
@@ -735,7 +920,37 @@ func (f *Fs) list(ctx context.Context, directory string, recursive bool, fn list
 			// Parse metadata from message text
 			meta := api.DecodeMetadata(m.Message)
 			if meta == nil {
-				continue // not an rclone-managed message
+				if !f.opt.NoMetadata {
+					continue // not an rclone-managed message
+				}
+				// Handle non-metadata file
+				media, ok := m.GetMedia()
+				if !ok {
+					continue
+				}
+				mediaDoc, ok := media.(*tg.MessageMediaDocument)
+				if !ok {
+					continue
+				}
+				doc, ok := mediaDoc.Document.(*tg.Document)
+				if !ok {
+					continue
+				}
+				fileName := ""
+				for _, attr := range doc.Attributes {
+					if f, ok := attr.(*tg.DocumentAttributeFilename); ok {
+						fileName = f.FileName
+						break
+					}
+				}
+				if fileName == "" {
+					continue
+				}
+				meta = &api.FileMetadata{
+					Path:    fileName,
+					Size:    doc.Size,
+					ModTime: int64(m.Date),
+				}
 			}
 
 			filePath := meta.Path
@@ -991,10 +1206,7 @@ func (f *Fs) Purge(ctx context.Context, dir string) error {
 
 	// Delete messages
 	err = f.pacer.Call(func() (bool, error) {
-		_, err := f.tgClient.MessagesDeleteMessages(ctx, &tg.MessagesDeleteMessagesRequest{
-			ID:     msgIDs,
-			Revoke: true,
-		})
+		err := f.deleteMessages(ctx, msgIDs)
 		if err != nil {
 			return shouldRetry(err), err
 		}
@@ -1067,6 +1279,13 @@ func (f *Fs) Copy(ctx context.Context, src fs.Object, remote string) (fs.Object,
 					}
 					meta.SetModTime(srcObj.modTime)
 
+					caption := ""
+					if !f.opt.NoMetadata {
+						caption = api.EncodeMetadata(meta)
+					} else {
+						caption = path.Base(fullPath)
+					}
+
 					f.pacer.Call(func() (bool, error) {
 						_, err := f.tgClient.MessagesEditMessage(ctx, &tg.MessagesEditMessageRequest{
 							Peer: f.peer,
@@ -1078,7 +1297,7 @@ func (f *Fs) Copy(ctx context.Context, src fs.Object, remote string) (fs.Object,
 									FileReference: doc.FileReference,
 								},
 							},
-							Message: api.EncodeMetadata(meta),
+							Message: caption,
 						})
 						if err != nil {
 							return shouldRetry(err), err
@@ -1173,10 +1392,17 @@ func (o *Object) SetModTime(ctx context.Context, modTime time.Time) error {
 	meta.SetModTime(modTime)
 
 	return o.fs.pacer.Call(func() (bool, error) {
+		caption := ""
+		if !o.fs.opt.NoMetadata {
+			caption = api.EncodeMetadata(meta)
+		} else {
+			caption = path.Base(fullPath)
+		}
+
 		_, err := o.fs.tgClient.MessagesEditMessage(ctx, &tg.MessagesEditMessageRequest{
 			Peer:    o.fs.peer,
 			ID:      o.msgID,
-			Message: api.EncodeMetadata(meta),
+			Message: caption,
 		})
 		if err != nil {
 			return shouldRetry(err), err
@@ -1196,7 +1422,7 @@ func (o *Object) Open(ctx context.Context, options ...fs.OpenOption) (io.ReadClo
 	var doc *tg.Document
 
 	err := o.fs.pacer.Call(func() (bool, error) {
-		msgs, err := o.fs.tgClient.MessagesGetMessages(ctx, []tg.InputMessageClass{&tg.InputMessageID{ID: o.msgID}})
+		msgs, err := o.fs.getMessages(ctx, []int{o.msgID})
 		if err != nil {
 			return shouldRetry(err), err
 		}
@@ -1515,8 +1741,13 @@ func (o *Object) Update(ctx context.Context, in io.Reader, src fs.ObjectInfo, op
 		SHA256: sha256Hash,
 	}
 	meta.SetModTime(modTime)
-	caption := api.EncodeMetadata(meta)
-	fs.Debugf(o, "Prepared metadata caption: %s", caption)
+	caption := ""
+	if !o.fs.opt.NoMetadata {
+		caption = api.EncodeMetadata(meta)
+	} else {
+		caption = path.Base(fullPath)
+	}
+	fs.Debugf(o, "Prepared caption: %s", caption)
 
 	// Detect MIME type
 	mimeType := fs.MimeType(ctx, src)
@@ -1575,10 +1806,7 @@ func (o *Object) Update(ctx context.Context, in io.Reader, src fs.ObjectInfo, op
 	// Delete old message if it exists
 	if oldMsgID > 0 {
 		_ = o.fs.pacer.Call(func() (bool, error) {
-			_, err := o.fs.tgClient.MessagesDeleteMessages(ctx, &tg.MessagesDeleteMessagesRequest{
-				ID:     []int{oldMsgID},
-				Revoke: true,
-			})
+			err := o.fs.deleteMessages(ctx, []int{oldMsgID})
 			return shouldRetry(err), err
 		})
 	}
@@ -1599,10 +1827,7 @@ func (o *Object) Remove(ctx context.Context) error {
 	}
 
 	return o.fs.pacer.Call(func() (bool, error) {
-		_, err := o.fs.tgClient.MessagesDeleteMessages(ctx, &tg.MessagesDeleteMessagesRequest{
-			ID:     []int{o.msgID},
-			Revoke: true,
-		})
+		err := o.fs.deleteMessages(ctx, []int{o.msgID})
 		if err != nil {
 			return shouldRetry(err), err
 		}
