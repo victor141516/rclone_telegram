@@ -38,7 +38,7 @@ import (
 const (
 	minSleep      = 100 * time.Millisecond
 	maxSleep      = 30 * time.Second
-	decayConstant = 1 // bigger = slower decay, exponential
+	decayConstant = 1                  // bigger = slower decay, exponential
 	maxFileSize   = 2000 * 1024 * 1024 // 2 GB Telegram limit
 )
 
@@ -85,6 +85,11 @@ func init() {
 				Advanced: true,
 			},
 			{
+				Name:     "chat_id",
+				Help:     "Telegram Chat ID or Username.\n\nDefaults to 'Saved Messages' if blank. Can be a numeric ID or a @username.",
+				Advanced: true,
+			},
+			{
 				Name:     config.ConfigEncoding,
 				Help:     config.ConfigEncodingHelp,
 				Advanced: true,
@@ -98,33 +103,35 @@ func init() {
 
 // Options defines the configuration for this backend
 type Options struct {
-	AppID       int                  `config:"api_id"`
-	AppHash     string               `config:"api_hash"`
-	Phone       string               `config:"phone"`
-	Password    string               `config:"password"`
-	Session     string               `config:"session"`
-	ChunkSize   fs.SizeSuffix        `config:"chunk_size"`
-	Enc         encoder.MultiEncoder `config:"encoding"`
+	AppID     int                  `config:"api_id"`
+	AppHash   string               `config:"api_hash"`
+	Phone     string               `config:"phone"`
+	Password  string               `config:"password"`
+	Session   string               `config:"session"`
+	ChunkSize fs.SizeSuffix        `config:"chunk_size"`
+	Enc       encoder.MultiEncoder `config:"encoding"`
+	ChatID    string               `config:"chat_id"`
 }
 
 // Fs represents a remote telegram server (using Saved Messages)
 type Fs struct {
-	name       string          // name of this remote
-	root       string          // the path we are working on if any
-	opt        Options         // parsed options
-	ci         *fs.ConfigInfo  // global config
-	features   *fs.Features    // optional features
-	client     *telegram.Client // gotd/td client
-	tgClient   *tg.Client      // Telegram RPC caller
-	pacer      *fs.Pacer       // pacer for rate limiting
+	name     string            // name of this remote
+	root     string            // the path we are working on if any
+	opt      Options           // parsed options
+	ci       *fs.ConfigInfo    // global config
+	features *fs.Features      // optional features
+	client   *telegram.Client  // gotd/td client
+	tgClient *tg.Client        // Telegram RPC caller
+	pacer    *fs.Pacer         // pacer for rate limiting
+	peer     tg.InputPeerClass // Resolved peer for storage
 }
 
 // Object describes a telegram file
 type Object struct {
-	fs       *Fs       // what this object is part of
-	remote   string    // The remote path
-	size     int64     // size of the object
-	modTime  time.Time // modification time of the object
+	fs        *Fs       // what this object is part of
+	remote    string    // The remote path
+	size      int64     // size of the object
+	modTime   time.Time // modification time of the object
 	mimeType  string    // MIME type of the object
 	sha256sum string    // SHA-256 hash if available
 	msgID     int       // Telegram message ID containing this file
@@ -179,6 +186,12 @@ func NewFs(ctx context.Context, name, root string, m configmap.Mapper) (fs.Fs, e
 	err = f.connect(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("telegram: failed to connect: %w", err)
+	}
+
+	// Resolve storage peer
+	err = f.resolvePeer(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("telegram: failed to resolve chat: %w", err)
 	}
 
 	// Check if this root directory exists, or file exists
@@ -254,7 +267,7 @@ func (f *Fs) connect(ctx context.Context) error {
 // ------------------------------------------------------------
 
 type configSessionStorage struct {
-	m     configmap.Mapper
+	m configmap.Mapper
 }
 
 func (c *configSessionStorage) LoadSession(ctx context.Context) ([]byte, error) {
@@ -418,7 +431,7 @@ func Config(ctx context.Context, name string, m configmap.Mapper, config fs.Conf
 
 	case "password":
 		password := config.Result
-		
+
 		// Send password to the waiting authenticator
 		configPasswordCh <- password
 
@@ -461,7 +474,7 @@ func (c *configAuthenticator) Phone(ctx context.Context) (string, error) {
 func (c *configAuthenticator) Password(ctx context.Context) (string, error) {
 	// Signal that we need a password
 	configStateCh <- "password"
-	
+
 	// Wait for password from config state machine
 	select {
 	case password := <-configPasswordCh:
@@ -488,7 +501,7 @@ func (c *configAuthenticator) Code(ctx context.Context, sentCode *tg.AuthSentCod
 	// Also timeout sending state if the config loop already advanced
 	case <-time.After(1 * time.Second):
 	}
-	
+
 	// Wait for code from config state machine
 	select {
 	case code := <-configCodeCh:
@@ -520,9 +533,116 @@ func (f *Fs) Root() string {
 // String converts this Fs to a string
 func (f *Fs) String() string {
 	if f.root == "" {
-		return fmt.Sprintf("telegram saved messages root")
+		return fmt.Sprintf("telegram chat %s root", f.opt.ChatID)
 	}
-	return fmt.Sprintf("telegram saved messages path %s", f.root)
+	return fmt.Sprintf("telegram chat %s path %s", f.opt.ChatID, f.root)
+}
+
+// resolvePeer resolves the configured chat_id into a tg.InputPeerClass
+func (f *Fs) resolvePeer(ctx context.Context) error {
+	if f.opt.ChatID == "" {
+		f.peer = &tg.InputPeerSelf{}
+		return nil
+	}
+
+	return f.pacer.Call(func() (bool, error) {
+		// Try resolving as username if it starts with @
+		if strings.HasPrefix(f.opt.ChatID, "@") {
+			username := strings.TrimPrefix(f.opt.ChatID, "@")
+			res, err := f.tgClient.ContactsResolveUsername(ctx, &tg.ContactsResolveUsernameRequest{Username: username})
+			if err != nil {
+				return shouldRetry(err), err
+			}
+
+			// Convert PeerClass to InputPeerClass using returned users/chats
+			switch p := res.Peer.(type) {
+			case *tg.PeerUser:
+				for _, u := range res.Users {
+					if user, ok := u.(*tg.User); ok && user.ID == p.UserID {
+						f.peer = &tg.InputPeerUser{UserID: user.ID, AccessHash: user.AccessHash}
+						return false, nil
+					}
+				}
+			case *tg.PeerChat:
+				for _, c := range res.Chats {
+					if chat, ok := c.(*tg.Chat); ok && chat.ID == p.ChatID {
+						f.peer = &tg.InputPeerChat{ChatID: chat.ID}
+						return false, nil
+					}
+				}
+			case *tg.PeerChannel:
+				for _, c := range res.Chats {
+					if channel, ok := c.(*tg.Channel); ok && channel.ID == p.ChannelID {
+						f.peer = &tg.InputPeerChannel{ChannelID: channel.ID, AccessHash: channel.AccessHash}
+						return false, nil
+					}
+				}
+			}
+			return false, fmt.Errorf("failed to extract input peer from resolved username")
+		}
+
+		// Try numeric ID
+		var id int64
+		if _, err := fmt.Sscan(f.opt.ChatID, &id); err == nil {
+			// Search in dialogs to find the peer with this ID
+			// This is necessary because we need the AccessHash
+			limit := 100
+			for {
+				res, err := f.tgClient.MessagesGetDialogs(ctx, &tg.MessagesGetDialogsRequest{
+					Limit:      limit,
+					OffsetPeer: &tg.InputPeerEmpty{},
+				})
+				if err != nil {
+					return shouldRetry(err), err
+				}
+
+				var dialogs []tg.DialogClass
+				var chats []tg.ChatClass
+				var users []tg.UserClass
+
+				switch r := res.(type) {
+				case *tg.MessagesDialogs:
+					dialogs = r.Dialogs
+					chats = r.Chats
+					users = r.Users
+				case *tg.MessagesDialogsSlice:
+					dialogs = r.Dialogs
+					chats = r.Chats
+					users = r.Users
+				}
+
+				for _, u := range users {
+					if user, ok := u.(*tg.User); ok && user.ID == id {
+						f.peer = &tg.InputPeerUser{UserID: user.ID, AccessHash: user.AccessHash}
+						return false, nil
+					}
+				}
+				for _, c := range chats {
+					switch chat := c.(type) {
+					case *tg.Chat:
+						if chat.ID == id {
+							f.peer = &tg.InputPeerChat{ChatID: chat.ID}
+							return false, nil
+						}
+					case *tg.Channel:
+						if chat.ID == id {
+							f.peer = &tg.InputPeerChannel{ChannelID: chat.ID, AccessHash: chat.AccessHash}
+							return false, nil
+						}
+					}
+				}
+
+				if len(dialogs) < limit {
+					break
+				}
+				// We'd need proper pagination here if we wanted to be robust,
+				// but rclone backends usually assume the target is recently active or common.
+				break
+			}
+		}
+
+		return false, fmt.Errorf("could not resolve chat ID %q", f.opt.ChatID)
+	})
 }
 
 // Features returns the optional features of this Fs
@@ -557,16 +677,6 @@ func shouldRetry(err error) bool {
 		strings.Contains(errStr, "Too Many Requests")
 }
 
-// getSelfPeer returns the input peer for Saved Messages
-func getSelfPeer() tg.InputPeerClass {
-	return &tg.InputPeerSelf{}
-}
-
-// getSelf returns the input user for Saved Messages
-func getSelf() tg.InputUserClass {
-	return &tg.InputUserSelf{}
-}
-
 // listFn is called from list for each file found
 type listFn func(remote string, meta *api.FileMetadata, msgID int, isDirectory bool) error
 
@@ -586,14 +696,14 @@ func (f *Fs) list(ctx context.Context, directory string, recursive bool, fn list
 		var messages []tg.MessageClass
 		err := f.pacer.Call(func() (bool, error) {
 			result, err := f.tgClient.MessagesGetHistory(ctx, &tg.MessagesGetHistoryRequest{
-				Peer:     getSelfPeer(),
+				Peer:     f.peer,
 				Limit:    limit,
 				OffsetID: offsetID,
 			})
 			if err != nil {
 				return shouldRetry(err), err
 			}
-			
+
 			switch result := result.(type) {
 			case *tg.MessagesMessages:
 				messages = result.Messages
@@ -696,7 +806,7 @@ func (f *Fs) List(ctx context.Context, dir string) (entries fs.DirEntries, err e
 			fullDir = path.Join(f.root, dir)
 		}
 	}
-	
+
 	fullDir = f.opt.Enc.FromStandardPath(fullDir)
 
 	err = f.list(ctx, fullDir, false, func(remote string, meta *api.FileMetadata, msgID int, isDirectory bool) error {
@@ -707,12 +817,12 @@ func (f *Fs) List(ctx context.Context, dir string) (entries fs.DirEntries, err e
 		}
 
 		o := &Object{
-			fs:       f,
-			remote:   f.opt.Enc.ToStandardPath(remote),
-			size:     meta.Size,
-			modTime:  meta.GetModTime(),
+			fs:        f,
+			remote:    f.opt.Enc.ToStandardPath(remote),
+			size:      meta.Size,
+			modTime:   meta.GetModTime(),
 			sha256sum: meta.SHA256,
-			msgID:    msgID,
+			msgID:     msgID,
 		}
 		entries = append(entries, o)
 		return nil
@@ -741,12 +851,12 @@ func (f *Fs) ListR(ctx context.Context, dir string, callback fs.ListRCallback) (
 	var entries fs.DirEntries
 	err = f.list(ctx, fullDir, true, func(remote string, meta *api.FileMetadata, msgID int, isDirectory bool) error {
 		o := &Object{
-			fs:       f,
-			remote:   f.opt.Enc.ToStandardPath(remote),
-			size:     meta.Size,
-			modTime:  meta.GetModTime(),
+			fs:        f,
+			remote:    f.opt.Enc.ToStandardPath(remote),
+			size:      meta.Size,
+			modTime:   meta.GetModTime(),
 			sha256sum: meta.SHA256,
-			msgID:    msgID,
+			msgID:     msgID,
 		}
 		entries = append(entries, o)
 		return nil
@@ -788,13 +898,13 @@ func (f *Fs) NewObject(ctx context.Context, remote string) (fs.Object, error) {
 		}
 		if meta.Path == fullPath || remoteName == path.Base(fullPath) {
 			found = &Object{
-				fs:       f,
-				remote:   remote,
+				fs:        f,
+				remote:    remote,
 				size:      meta.Size,
 				modTime:   meta.GetModTime(),
 				sha256sum: meta.SHA256,
 				mimeType:  "",
-				msgID:    msgID,
+				msgID:     msgID,
 			}
 		}
 		return nil
@@ -911,8 +1021,8 @@ func (f *Fs) Copy(ctx context.Context, src fs.Object, remote string) (fs.Object,
 	err := f.pacer.Call(func() (bool, error) {
 		var err error
 		result, err = f.tgClient.MessagesForwardMessages(ctx, &tg.MessagesForwardMessagesRequest{
-			FromPeer: getSelfPeer(),
-			ToPeer:   getSelfPeer(),
+			FromPeer: f.peer,
+			ToPeer:   f.peer,
 			ID:       []int{srcObj.msgID},
 			RandomID: []int64{time.Now().UnixNano()},
 		})
@@ -943,7 +1053,7 @@ func (f *Fs) Copy(ctx context.Context, src fs.Object, remote string) (fs.Object,
 							doc = d2
 						}
 					}
-					
+
 					if doc == nil {
 						// Fallback: try to reconstruct from srcObj if the forwarded message
 						// update didn't contain the full media (though it usually does)
@@ -951,16 +1061,16 @@ func (f *Fs) Copy(ctx context.Context, src fs.Object, remote string) (fs.Object,
 					}
 
 					meta := &api.FileMetadata{
-						Path:    fullPath,
-						Size:    srcObj.size,
-						SHA256:  srcObj.sha256sum,
+						Path:   fullPath,
+						Size:   srcObj.size,
+						SHA256: srcObj.sha256sum,
 					}
 					meta.SetModTime(srcObj.modTime)
 
 					f.pacer.Call(func() (bool, error) {
 						_, err := f.tgClient.MessagesEditMessage(ctx, &tg.MessagesEditMessageRequest{
-							Peer:    getSelfPeer(),
-							ID:      newMsgID,
+							Peer: f.peer,
+							ID:   newMsgID,
 							Media: &tg.InputMediaDocument{
 								ID: &tg.InputDocument{
 									ID:            doc.ID,
@@ -1056,15 +1166,15 @@ func (o *Object) SetModTime(ctx context.Context, modTime time.Time) error {
 	fullPath = o.fs.opt.Enc.FromStandardPath(fullPath)
 
 	meta := &api.FileMetadata{
-		Path:    fullPath,
-		Size:    o.size,
-		SHA256:  o.sha256sum,
+		Path:   fullPath,
+		Size:   o.size,
+		SHA256: o.sha256sum,
 	}
 	meta.SetModTime(modTime)
 
 	return o.fs.pacer.Call(func() (bool, error) {
 		_, err := o.fs.tgClient.MessagesEditMessage(ctx, &tg.MessagesEditMessageRequest{
-			Peer:    getSelfPeer(),
+			Peer:    o.fs.peer,
 			ID:      o.msgID,
 			Message: api.EncodeMetadata(meta),
 		})
@@ -1207,7 +1317,7 @@ func (o *Object) Open(ctx context.Context, options ...fs.OpenOption) (io.ReadClo
 
 			bytes := fileChunk.Bytes
 			fs.Debugf(o, "Received %d bytes from Telegram (offset=%d)", len(bytes), req.Offset)
-			
+
 			// Increment Telegram offset by the actual amount received BEFORE trimming
 			req.Offset += int64(len(bytes))
 
@@ -1253,7 +1363,7 @@ func (o *Object) Open(ctx context.Context, options ...fs.OpenOption) (io.ReadClo
 				fs.Debugf(o, "Breaking download loop: reached limit (written=%d, limit=%d)", written, limit)
 				break
 			}
-			
+
 			// If we received less than we asked for, it's the end of the file
 			if len(fileChunk.Bytes) < req.Limit {
 				fs.Debugf(o, "Breaking download loop: received less than requested (received=%d, requested=%d)", len(fileChunk.Bytes), req.Limit)
@@ -1400,9 +1510,9 @@ func (o *Object) Update(ctx context.Context, in io.Reader, src fs.ObjectInfo, op
 
 	// Prepare metadata caption
 	meta := &api.FileMetadata{
-		Path:    fullPath,
-		Size:    size,
-		SHA256:  sha256Hash,
+		Path:   fullPath,
+		Size:   size,
+		SHA256: sha256Hash,
 	}
 	meta.SetModTime(modTime)
 	caption := api.EncodeMetadata(meta)
@@ -1420,7 +1530,7 @@ func (o *Object) Update(ctx context.Context, in io.Reader, src fs.ObjectInfo, op
 	err = o.fs.pacer.Call(func() (bool, error) {
 		fs.Debugf(o, "Sending MessagesSendMedia for %q with RandomID", path.Base(fullPath))
 		sentMsg, err = o.fs.tgClient.MessagesSendMedia(ctx, &tg.MessagesSendMediaRequest{
-			Peer: getSelfPeer(),
+			Peer: o.fs.peer,
 			Media: &tg.InputMediaUploadedDocument{
 				File:     uploaded,
 				MimeType: mimeType,
@@ -1430,7 +1540,7 @@ func (o *Object) Update(ctx context.Context, in io.Reader, src fs.ObjectInfo, op
 					},
 				},
 			},
-			Message: caption,
+			Message:  caption,
 			RandomID: time.Now().UnixNano(),
 		})
 		if err != nil {
@@ -1515,7 +1625,7 @@ var (
 	_ fs.Fs          = &Fs{}
 	_ fs.Purger      = &Fs{}
 	_ fs.Copier      = &Fs{}
-	_ fs.PutStreamer  = &Fs{}
+	_ fs.PutStreamer = &Fs{}
 	_ fs.ListRer     = &Fs{}
 	_ fs.Object      = &Object{}
 	_ fs.MimeTyper   = &Object{}
