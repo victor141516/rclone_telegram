@@ -34,6 +34,8 @@ type ReadFileHandle struct {
 	noSeek      bool
 	sizeUnknown bool // set if size of source is not known
 	opened      bool
+	ctx         context.Context    // cancelled when the handle is closed to unblock pending downloads
+	cancel      context.CancelFunc // cancels ctx
 }
 
 // Check interfaces
@@ -56,6 +58,7 @@ func newReadFileHandle(f *File) (*ReadFileHandle, error) {
 		}
 	}
 
+	ctx, cancel := context.WithCancel(context.Background())
 	fh := &ReadFileHandle{
 		remote:      o.Remote(),
 		noSeek:      f.VFS().Opt.NoSeek,
@@ -63,6 +66,8 @@ func newReadFileHandle(f *File) (*ReadFileHandle, error) {
 		hash:        mhash,
 		size:        nonNegative(o.Size()),
 		sizeUnknown: o.Size() < 0,
+		ctx:         ctx,
+		cancel:      cancel,
 	}
 	fh.cond = sync.Cond{L: &fh.mu}
 	return fh, nil
@@ -76,13 +81,29 @@ func (fh *ReadFileHandle) openPending() (err error) {
 	}
 	o := fh.file.getObject()
 	opt := &fh.file.VFS().Opt
-	r, err := chunkedreader.New(context.TODO(), o, int64(opt.ChunkSize), int64(opt.ChunkSizeLimit), opt.ChunkStreams).Open()
+
+	// Determine effective chunk size: start with the VFS setting, then apply
+	// backend hint. The backend may advertise a MaxReadChunkSize to prevent
+	// the VFS from opening overly large ranges (e.g. Telegram's 1 MiB API limit).
+	chunkSize := int64(opt.ChunkSize)
+	if chunkSize > 0 {
+		if features := o.Fs().Features(); features != nil && features.MaxReadChunkSize > 0 {
+			if maxChunk := int64(features.MaxReadChunkSize); chunkSize > maxChunk {
+				fs.Debugf(o, "openPending: clamping vfs-read-chunk-size from %d to backend MaxReadChunkSize %d", chunkSize, maxChunk)
+				chunkSize = maxChunk
+			}
+		}
+	}
+
+	// Use fh.ctx so that cancelling the handle (on Close) also cancels any
+	// in-progress download goroutine, allowing StopBuffering to return quickly.
+	r, err := chunkedreader.New(fh.ctx, o, chunkSize, int64(opt.ChunkSizeLimit), opt.ChunkStreams).Open()
 	if err != nil {
 		return err
 	}
 	tr := accounting.GlobalStats().NewTransfer(o, nil)
 	fh.done = tr.Done
-	fh.r = tr.Account(context.TODO(), r).WithBuffer() // account the transfer
+	fh.r = tr.Account(fh.ctx, r).WithBuffer() // account the transfer
 	fh.opened = true
 
 	return nil
@@ -135,7 +156,7 @@ func (fh *ReadFileHandle) seek(offset int64, reopen bool) (err error) {
 	}
 	if !reopen {
 		fs.Debugf(fh.remote, "ReadFileHandle.seek from %d to %d (fs.RangeSeeker)", fh.offset, offset)
-		_, err = r.RangeSeek(context.TODO(), offset, io.SeekStart, -1)
+		_, err = r.RangeSeek(fh.ctx, offset, io.SeekStart, -1)
 		if err != nil {
 			fs.Debugf(fh.remote, "ReadFileHandle.Read fs.RangeSeeker failed: %v", err)
 			return err
@@ -147,10 +168,18 @@ func (fh *ReadFileHandle) seek(offset int64, reopen bool) (err error) {
 		if err != nil {
 			fs.Debugf(fh.remote, "ReadFileHandle.Read seek close old failed: %v", err)
 		}
-		// re-open with a seek
+		// re-open with a seek; re-use fh.ctx so close cancels these too
 		o := fh.file.getObject()
 		opt := &fh.file.VFS().Opt
-		r = chunkedreader.New(context.TODO(), o, int64(opt.ChunkSize), int64(opt.ChunkSizeLimit), opt.ChunkStreams)
+		chunkSize := int64(opt.ChunkSize)
+		if chunkSize > 0 {
+			if features := o.Fs().Features(); features != nil && features.MaxReadChunkSize > 0 {
+				if maxChunk := int64(features.MaxReadChunkSize); chunkSize > maxChunk {
+					chunkSize = maxChunk
+				}
+			}
+		}
+		r = chunkedreader.New(fh.ctx, o, chunkSize, int64(opt.ChunkSizeLimit), opt.ChunkStreams)
 		_, err := r.Seek(offset, 0)
 		if err != nil {
 			fs.Debugf(fh.remote, "ReadFileHandle.Read seek failed: %v", err)
@@ -162,7 +191,7 @@ func (fh *ReadFileHandle) seek(offset int64, reopen bool) (err error) {
 			return err
 		}
 	}
-	fh.r.UpdateReader(context.TODO(), r)
+	fh.r.UpdateReader(fh.ctx, r)
 	fh.offset = offset
 	return nil
 }
@@ -413,10 +442,17 @@ func (fh *ReadFileHandle) close() error {
 	}
 	fh.closed = true
 
+	// Cancel fh.ctx first. This makes any in-progress download goroutines
+	// (e.g. in the telegram backend) return immediately with a context error,
+	// which in turn unblocks the asyncreader goroutine that may be blocked in
+	// Read(), allowing StopBuffering/Abandon to return without waiting for the
+	// next network round-trip.
+	fh.cancel()
+
 	if fh.opened {
 		var err error
 		defer func() {
-			fh.done(context.TODO(), err)
+			fh.done(context.Background(), err)
 		}()
 		// Close first so that we have hashes
 		err = fh.r.Close()

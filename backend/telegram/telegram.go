@@ -87,7 +87,7 @@ func init() {
 			},
 			{
 				Name:     "chat_id",
-				Help:     "Telegram Chat ID or Username.\n\nDefaults to 'Saved Messages' if blank. Can be a numeric ID or a @username.",
+				Help:     "Telegram Chat ID or Username.\n\nDefaults to 'Saved Messages' if blank. Can be a numeric ID, a @username, or the special value \"me\" to use Saved Messages explicitly.",
 				Advanced: true,
 			},
 			{
@@ -201,6 +201,12 @@ func NewFs(ctx context.Context, name, root string, m configmap.Mapper) (fs.Fs, e
 	f.features = (&fs.Features{
 		ReadMimeType: true,
 		SlowHash:     true,
+		// Telegram's upload.getFile API operates in 1 MiB internal blocks;
+		// requesting larger chunks from the VFS would cause excessive
+		// pre-fetching via the async reader without any performance benefit.
+		// Capping the VFS read chunk size at 1 MiB matches Telegram's natural
+		// transfer unit and ensures the async reader fills quickly.
+		MaxReadChunkSize: 1 * 1024 * 1024,
 	}).Fill(ctx, f)
 
 	// Set up session storage
@@ -253,6 +259,7 @@ func (f *Fs) connect(ctx context.Context) error {
 		err := f.client.Run(bgCtx, func(cCtx context.Context) error {
 			f.tgClient = f.client.API()
 
+			fs.Debugf(f, "API call: Auth.Status")
 			status, err := f.client.Auth().Status(cCtx)
 			if err != nil {
 				ch <- fmt.Errorf("auth status: %w", err)
@@ -362,6 +369,7 @@ func Config(ctx context.Context, name string, m configmap.Mapper, config fs.Conf
 			// retry client.Run until it stabilizes and succeeds
 			for retries := 0; retries < 5; retries++ {
 				flowErr = client.Run(ctx, func(cCtx context.Context) error {
+					fs.Debugf(nil, "API call: Auth.Status (config send_code)")
 					status, err := client.Auth().Status(cCtx)
 					if err != nil {
 						return err
@@ -420,6 +428,7 @@ func Config(ctx context.Context, name string, m configmap.Mapper, config fs.Conf
 			errCh := make(chan error, 1)
 			go func() {
 				err := client.Run(ctx, func(cCtx context.Context) error {
+					fs.Debugf(nil, "API call: Auth.ResendCode phone=%q", phone)
 					_, err := client.Auth().ResendCode(cCtx, phone, codeHash)
 					return err
 				})
@@ -597,7 +606,7 @@ func Config(ctx context.Context, name string, m configmap.Mapper, config fs.Conf
 
 	case "chat_id":
 		val := config.Result
-		if val == "self" {
+		if val == "self" || strings.EqualFold(val, "me") {
 			val = ""
 		}
 		m.Set("chat_id", val)
@@ -705,7 +714,7 @@ func (f *Fs) String() string {
 
 // resolvePeer resolves the configured chat_id into a tg.InputPeerClass
 func (f *Fs) resolvePeer(ctx context.Context) error {
-	if f.opt.ChatID == "" {
+	if f.opt.ChatID == "" || strings.EqualFold(f.opt.ChatID, "me") {
 		f.peer = &tg.InputPeerSelf{}
 		return nil
 	}
@@ -714,6 +723,7 @@ func (f *Fs) resolvePeer(ctx context.Context) error {
 		// Try resolving as username if it starts with @
 		if strings.HasPrefix(f.opt.ChatID, "@") {
 			username := strings.TrimPrefix(f.opt.ChatID, "@")
+			fs.Debugf(f, "API call: ContactsResolveUsername username=%q", username)
 			res, err := f.tgClient.ContactsResolveUsername(ctx, &tg.ContactsResolveUsernameRequest{Username: username})
 			if err != nil {
 				return shouldRetry(err), err
@@ -753,6 +763,7 @@ func (f *Fs) resolvePeer(ctx context.Context) error {
 			// This is necessary because we need the AccessHash
 			limit := 100
 			for {
+				fs.Debugf(f, "API call: MessagesGetDialogs limit=%d", limit)
 				res, err := f.tgClient.MessagesGetDialogs(ctx, &tg.MessagesGetDialogsRequest{
 					Limit:      limit,
 					OffsetPeer: &tg.InputPeerEmpty{},
@@ -819,6 +830,7 @@ func (f *Fs) getMessages(ctx context.Context, ids []int) (tg.MessagesMessagesCla
 
 	switch p := f.peer.(type) {
 	case *tg.InputPeerChannel:
+		fs.Debugf(f, "API call: ChannelsGetMessages ids=%v", ids)
 		return f.tgClient.ChannelsGetMessages(ctx, &tg.ChannelsGetMessagesRequest{
 			Channel: &tg.InputChannel{
 				ChannelID:  p.ChannelID,
@@ -827,6 +839,7 @@ func (f *Fs) getMessages(ctx context.Context, ids []int) (tg.MessagesMessagesCla
 			ID: inputMessages,
 		})
 	default:
+		fs.Debugf(f, "API call: MessagesGetMessages ids=%v", ids)
 		return f.tgClient.MessagesGetMessages(ctx, inputMessages)
 	}
 }
@@ -835,6 +848,7 @@ func (f *Fs) getMessages(ctx context.Context, ids []int) (tg.MessagesMessagesCla
 func (f *Fs) deleteMessages(ctx context.Context, ids []int) error {
 	switch p := f.peer.(type) {
 	case *tg.InputPeerChannel:
+		fs.Debugf(f, "API call: ChannelsDeleteMessages ids=%v", ids)
 		_, err := f.tgClient.ChannelsDeleteMessages(ctx, &tg.ChannelsDeleteMessagesRequest{
 			Channel: &tg.InputChannel{
 				ChannelID:  p.ChannelID,
@@ -844,6 +858,7 @@ func (f *Fs) deleteMessages(ctx context.Context, ids []int) error {
 		})
 		return err
 	default:
+		fs.Debugf(f, "API call: MessagesDeleteMessages ids=%v", ids)
 		_, err := f.tgClient.MessagesDeleteMessages(ctx, &tg.MessagesDeleteMessagesRequest{
 			ID:     ids,
 			Revoke: true,
@@ -902,6 +917,7 @@ func (f *Fs) list(ctx context.Context, directory string, recursive bool, fn list
 	for {
 		var messages []tg.MessageClass
 		err := f.pacer.Call(func() (bool, error) {
+			fs.Debugf(f, "API call: MessagesGetHistory limit=%d offsetID=%d", limit, offsetID)
 			result, err := f.tgClient.MessagesGetHistory(ctx, &tg.MessagesGetHistoryRequest{
 				Peer:     f.peer,
 				Limit:    limit,
@@ -1254,6 +1270,7 @@ func (f *Fs) Copy(ctx context.Context, src fs.Object, remote string) (fs.Object,
 	var result tg.UpdatesClass
 	err := f.pacer.Call(func() (bool, error) {
 		var err error
+		fs.Debugf(f, "API call: MessagesForwardMessages msgID=%d", srcObj.msgID)
 		result, err = f.tgClient.MessagesForwardMessages(ctx, &tg.MessagesForwardMessagesRequest{
 			FromPeer: f.peer,
 			ToPeer:   f.peer,
@@ -1309,6 +1326,7 @@ func (f *Fs) Copy(ctx context.Context, src fs.Object, remote string) (fs.Object,
 					}
 
 					f.pacer.Call(func() (bool, error) {
+						fs.Debugf(f, "API call: MessagesEditMessage (copy caption update) msgID=%d", newMsgID)
 						_, err := f.tgClient.MessagesEditMessage(ctx, &tg.MessagesEditMessageRequest{
 							Peer: f.peer,
 							ID:   newMsgID,
@@ -1421,6 +1439,7 @@ func (o *Object) SetModTime(ctx context.Context, modTime time.Time) error {
 			caption = path.Base(fullPath)
 		}
 
+		fs.Debugf(o, "API call: MessagesEditMessage (SetModTime) msgID=%d", o.msgID)
 		_, err := o.fs.tgClient.MessagesEditMessage(ctx, &tg.MessagesEditMessageRequest{
 			Peer:    o.fs.peer,
 			ID:      o.msgID,
@@ -1714,6 +1733,7 @@ func (o *Object) Open(ctx context.Context, options ...fs.OpenOption) (io.ReadClo
 	// reused across all subsequent RangeSeek calls without extra RTTs.
 	var doc *tg.Document
 	err := o.fs.pacer.Call(func() (bool, error) {
+		fs.Debugf(o, "API call: getMessages (Open) msgID=%d", o.msgID)
 		msgs, err := o.fs.getMessages(ctx, []int{o.msgID})
 		if err != nil {
 			return shouldRetry(err), err
@@ -1826,6 +1846,7 @@ func (o *Object) Update(ctx context.Context, in io.Reader, src fs.ObjectInfo, op
 			}
 
 			err = o.fs.pacer.Call(func() (bool, error) {
+				fs.Debugf(o, "API call: UploadSaveBigFilePart part=%d/%d", i, totalParts)
 				_, err := o.fs.tgClient.UploadSaveBigFilePart(ctx, &tg.UploadSaveBigFilePartRequest{
 					FileID:         fileID,
 					FilePart:       i,
@@ -1996,6 +2017,7 @@ func (o *Object) Remove(ctx context.Context) error {
 	}
 
 	return o.fs.pacer.Call(func() (bool, error) {
+		fs.Debugf(o, "API call: deleteMessages (Remove) msgID=%d", o.msgID)
 		err := o.fs.deleteMessages(ctx, []int{o.msgID})
 		if err != nil {
 			return shouldRetry(err), err
