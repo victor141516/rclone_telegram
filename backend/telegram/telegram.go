@@ -18,12 +18,16 @@ import (
 	"sync"
 	"time"
 
+	"github.com/cenkalti/backoff/v4"
+	"github.com/gotd/td/bin"
 	"github.com/gotd/td/crypto"
 	"github.com/gotd/td/session"
 	"github.com/gotd/td/telegram"
 	"github.com/gotd/td/telegram/auth"
+	"github.com/gotd/td/telegram/downloader"
 	"github.com/gotd/td/telegram/uploader"
 	"github.com/gotd/td/tg"
+	"github.com/gotd/td/tgerr"
 	"go.uber.org/zap"
 
 	"github.com/rclone/rclone/backend/telegram/api"
@@ -41,7 +45,80 @@ const (
 	maxSleep      = 30 * time.Second
 	decayConstant = 1                  // bigger = slower decay, exponential
 	maxFileSize   = 2000 * 1024 * 1024 // 2 GB Telegram limit
+
+	// maxPartSizeDownload is the maximum chunk size for download.getFile requests.
+	// Per Telegram API docs this must be 1 MB (and must be a multiple of 4 KB).
+	maxPartSizeDownload = 1024 * 1024
+
+	// defaultPoolSize is the number of connections per DC in the pool.
+	defaultPoolSize = 2
+
+	// reconnectTimeout controls the maximum elapsed time for exponential reconnect backoff.
+	reconnectTimeout = 5 * time.Minute
 )
+
+// threadsLevels maps file size to optimal thread count, inspired by TDL.
+// Small files incur too much coordination overhead with many threads.
+var threadsLevels = []struct {
+	threads int
+	size    int64
+}{
+	{1, 1 << 20},  // < 1 MB:  1 thread
+	{2, 5 << 20},  // < 5 MB:  2 threads
+	{4, 20 << 20}, // < 20 MB: 4 threads
+	{8, 50 << 20}, // < 50 MB: 8 threads
+}
+
+// bestThreads returns the optimal number of download/upload threads for the
+// given file size, capped to max threads (from Options.Threads).
+func bestThreads(size, max int) int {
+	if max <= 0 {
+		max = 4
+	}
+	for _, level := range threadsLevels {
+		if size < int(level.size) {
+			if level.threads < max {
+				return level.threads
+			}
+			return max
+		}
+	}
+	return max
+}
+
+// takeoutInvoker wraps a tg.Invoker so that all RPC calls are routed through
+// an active takeout session (InvokeWithTakeoutRequest) for higher rate limits.
+// This mirrors the technique used in TDL (core/middlewares/takeout/middleware.go).
+type takeoutInvoker struct {
+	inner     tg.Invoker
+	takeoutID int64
+}
+
+// takeoutEncoderObject wraps a bin.Encoder so it also satisfies bin.Object
+// (which requires both Encode and Decode). The Decode is a no-op because
+// InvokeWithTakeoutRequest wraps an encoder; the actual response is decoded
+// by the next invoker in the chain.
+type takeoutEncoderObject struct{ bin.Encoder }
+
+func (takeoutEncoderObject) Decode(_ *bin.Buffer) error { return nil }
+
+func (t takeoutInvoker) Invoke(ctx context.Context, input bin.Encoder, output bin.Decoder) error {
+	return t.inner.Invoke(ctx, &tg.InvokeWithTakeoutRequest{
+		TakeoutID: t.takeoutID,
+		Query:     takeoutEncoderObject{input},
+	}, output)
+}
+
+// internalTGErrors are Telegram server-side errors that should be retried
+// (from TDL's retry middleware).
+var internalTGErrors = []string{
+	"Timedout",
+	"No workers running",
+	"RPC_CALL_FAIL",
+	"RPC_MCGET_FAIL",
+	"WORKER_BUSY_TOO_LONG_RETRY",
+	"memory limit exit",
+}
 
 // Register with Fs
 func init() {
@@ -97,6 +174,24 @@ func init() {
 				Advanced: true,
 			},
 			{
+				Name:     "threads",
+				Help:     "Maximum number of parallel upload/download threads per file.\n\nHigher values improve throughput for large files but use more memory.\nSet to 0 to use auto-selection based on file size.",
+				Default:  4,
+				Advanced: true,
+			},
+			{
+				Name:     "pool_size",
+				Help:     "Number of connections to maintain per Telegram datacenter.\n\nIncreasing this can improve throughput when transferring many files concurrently.",
+				Default:  defaultPoolSize,
+				Advanced: true,
+			},
+			{
+				Name:     "takeout",
+				Help:     "Enable Telegram takeout mode for downloads.\n\nWhen enabled, downloads are wrapped in a takeout session which grants higher rate limits for file access. Useful when downloading many files or from accounts with Premium.\n\nNote: Takeout sessions are only available for the account owner.",
+				Default:  false,
+				Advanced: true,
+			},
+			{
 				Name:     config.ConfigEncoding,
 				Help:     config.ConfigEncodingHelp,
 				Advanced: true,
@@ -119,19 +214,75 @@ type Options struct {
 	Enc        encoder.MultiEncoder `config:"encoding"`
 	ChatID     string               `config:"chat_id"`
 	NoMetadata bool                 `config:"no_metadata"`
+	Threads    int                  `config:"threads"`
+	PoolSize   int                  `config:"pool_size"`
+	Takeout    bool                 `config:"takeout"`
+}
+
+// dcPool manages per-DC connection pools for optimized file transfers.
+// Each entry holds a CloseInvoker that multiplexes connections to one DC.
+type dcPool struct {
+	mu       sync.Mutex
+	client   *telegram.Client
+	invokers map[int]telegram.CloseInvoker
+	size     int64
+}
+
+func newDCPool(client *telegram.Client, size int64) *dcPool {
+	return &dcPool{
+		client:   client,
+		invokers: make(map[int]telegram.CloseInvoker),
+		size:     size,
+	}
+}
+
+// clientFor returns a *tg.Client connected to the given DC.
+// For the current DC it creates a Pool; for remote DCs it uses DC().
+func (p *dcPool) clientFor(ctx context.Context, dcID int) *tg.Client {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	if inv, ok := p.invokers[dcID]; ok {
+		return tg.NewClient(inv)
+	}
+
+	// Lazy-init the pool/DC connection
+	currentDC := p.client.Config().ThisDC
+	var inv telegram.CloseInvoker
+	var err error
+	if dcID == currentDC {
+		inv, err = p.client.Pool(p.size)
+	} else {
+		inv, err = p.client.DC(ctx, dcID, p.size)
+	}
+	if err != nil {
+		// Degrade gracefully: fall back to the default client
+		return p.client.API()
+	}
+	p.invokers[dcID] = inv
+	return tg.NewClient(inv)
+}
+
+func (p *dcPool) close() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, inv := range p.invokers {
+		_ = inv.Close()
+	}
 }
 
 // Fs represents a remote telegram server (using Saved Messages)
 type Fs struct {
-	name     string            // name of this remote
-	root     string            // the path we are working on if any
-	opt      Options           // parsed options
-	ci       *fs.ConfigInfo    // global config
-	features *fs.Features      // optional features
-	client   *telegram.Client  // gotd/td client
-	tgClient *tg.Client        // Telegram RPC caller
-	pacer    *fs.Pacer         // pacer for rate limiting
-	peer     tg.InputPeerClass // Resolved peer for storage
+	name      string            // name of this remote
+	root      string            // the path we are working on if any
+	opt       Options           // parsed options
+	features  *fs.Features      // optional features
+	client    *telegram.Client  // gotd/td client
+	tgClient  *tg.Client        // Telegram RPC caller (default DC)
+	pool      *dcPool           // per-DC connection pool for parallel transfers
+	pacer     *fs.Pacer         // pacer for rate limiting
+	peer      tg.InputPeerClass // Resolved peer for storage
+	takeoutID int64             // >0 if a takeout session is active
 }
 
 // Object describes a telegram file
@@ -188,12 +339,9 @@ func NewFs(ctx context.Context, name, root string, m configmap.Mapper) (fs.Fs, e
 		return nil, err
 	}
 
-	ci := fs.GetConfig(ctx)
-
 	f := &Fs{
 		name:  name,
 		opt:   *opt,
-		ci:    ci,
 		pacer: fs.NewPacer(ctx, pacer.NewDefault(pacer.MinSleep(minSleep), pacer.MaxSleep(maxSleep), pacer.DecayConstant(decayConstant))),
 	}
 	f.setRoot(root)
@@ -212,9 +360,25 @@ func NewFs(ctx context.Context, name, root string, m configmap.Mapper) (fs.Fs, e
 	// Set up session storage
 	sessionStorage := &configSessionStorage{m: m}
 
-	// Create the Telegram client
+	// Build default middlewares: retry → recovery (with exponential backoff).
+	// These are applied to every RPC call on the client.
+	defMiddlewares := newDefaultMiddlewares(ctx)
+
+	// Create the Telegram client with proper production configuration
+	// (reconnection backoff, retry intervals, dial timeout, middlewares).
 	f.client = telegram.NewClient(opt.AppID, opt.AppHash, telegram.Options{
 		SessionStorage: sessionStorage,
+		ReconnectionBackoff: func() backoff.BackOff {
+			b := backoff.NewExponentialBackOff()
+			b.Multiplier = 1.1
+			b.MaxElapsedTime = reconnectTimeout
+			b.MaxInterval = 10 * time.Second
+			return b
+		},
+		RetryInterval: 5 * time.Second,
+		MaxRetries:    5,
+		DialTimeout:   10 * time.Second,
+		Middlewares:   defMiddlewares,
 	})
 
 	// Connect and authenticate
@@ -245,12 +409,28 @@ func NewFs(ctx context.Context, name, root string, m configmap.Mapper) (fs.Fs, e
 	return f, nil
 }
 
-// connect establishes the client connection and verifies authentication
+// connect establishes the client connection and verifies authentication.
+// After a successful auth check it also initialises the DC pool.
 func (f *Fs) connect(ctx context.Context) error {
 	ch := make(chan error, 1)
 
 	bgCtx, cancel := context.WithCancel(context.Background())
-	f.features.Shutdown = func(ctx context.Context) error {
+	f.features.Shutdown = func(shutCtx context.Context) error {
+		// Finish any active takeout session cleanly before disconnecting.
+		if f.takeoutID != 0 {
+			finishReq := &tg.AccountFinishTakeoutSessionRequest{Success: true}
+			finishReq.SetFlags()
+			if _, err := f.tgClient.AccountFinishTakeoutSession(shutCtx, finishReq); err != nil {
+				fs.Logf(f, "telegram: could not finish takeout session: %v", err)
+			} else {
+				fs.Debugf(f, "telegram: takeout session finished (id=%d)", f.takeoutID)
+			}
+			f.takeoutID = 0
+		}
+		// Shut down the DC pool before stopping the client.
+		if f.pool != nil {
+			f.pool.close()
+		}
 		cancel()
 		return nil
 	}
@@ -269,6 +449,29 @@ func (f *Fs) connect(ctx context.Context) error {
 			if !status.Authorized {
 				ch <- errors.New("not authenticated. Please run `rclone config reconnect telegram:` to authenticate")
 				return nil
+			}
+
+			// Initialise the DC pool now that we have an active client.
+			poolSize := int64(f.opt.PoolSize)
+			if poolSize <= 0 {
+				poolSize = defaultPoolSize
+			}
+			f.pool = newDCPool(f.client, poolSize)
+
+			// Optionally start a takeout session for higher download rate limits.
+			if f.opt.Takeout {
+				req := &tg.AccountInitTakeoutSessionRequest{
+					Files:       true,
+					FileMaxSize: 4000 * 1024 * 1024, // 4 GB
+				}
+				req.SetFlags()
+				session, err := f.tgClient.AccountInitTakeoutSession(cCtx, req)
+				if err != nil {
+					fs.Logf(f, "telegram: could not start takeout session: %v (continuing without takeout)", err)
+				} else {
+					f.takeoutID = session.ID
+					fs.Debugf(f, "telegram: takeout session started (id=%d)", f.takeoutID)
+				}
 			}
 
 			ch <- nil
@@ -886,17 +1089,87 @@ func (f *Fs) Hashes() hash.Set {
 // Listing
 // ------------------------------------------------------------
 
-// shouldRetry returns true if the error indicates we should retry
+// newDefaultMiddlewares returns the default set of telegram.Middleware to apply
+// to every RPC call: recovery (exponential backoff on transport errors) and
+// retry (for known Telegram server-side internal errors).
+// This mirrors the approach used by TDL (tclient/tclient.go).
+func newDefaultMiddlewares(ctx context.Context) []telegram.Middleware {
+	bo := backoff.NewExponentialBackOff()
+	bo.Multiplier = 1.1
+	bo.MaxElapsedTime = reconnectTimeout
+	bo.MaxInterval = 10 * time.Second
+
+	return []telegram.Middleware{
+		// Recovery: retry any non-Telegram-business error (network failures, etc.)
+		// with exponential backoff — stops only on context cancellation.
+		telegram.MiddlewareFunc(func(next tg.Invoker) telegram.InvokeFunc {
+			return func(rpcCtx context.Context, input bin.Encoder, output bin.Decoder) error {
+				return backoff.RetryNotify(func() error {
+					if err := next.Invoke(rpcCtx, input, output); err != nil {
+						// Stop retrying if context is cancelled.
+						select {
+						case <-ctx.Done():
+							return backoff.Permanent(err)
+						case <-rpcCtx.Done():
+							return backoff.Permanent(err)
+						default:
+						}
+						// Only retry non-Telegram-business errors (transport/network).
+						if _, ok := tgerr.As(err); ok {
+							return backoff.Permanent(err)
+						}
+						return err
+					}
+					return nil
+				}, bo, func(err error, d time.Duration) {
+					fs.Debugf(nil, "telegram: connection recovery backoff %v: %v", d, err)
+				})
+			}
+		}),
+		// Retry: retry known internal Telegram server errors up to 5 times.
+		telegram.MiddlewareFunc(func(next tg.Invoker) telegram.InvokeFunc {
+			return func(rpcCtx context.Context, input bin.Encoder, output bin.Decoder) error {
+				const maxRetries = 5
+				for attempt := 0; attempt < maxRetries; attempt++ {
+					if err := next.Invoke(rpcCtx, input, output); err != nil {
+						if tgerr.Is(err, internalTGErrors...) {
+							fs.Debugf(nil, "telegram: internal error retry %d/%d: %v", attempt+1, maxRetries, err)
+							continue
+						}
+						return err
+					}
+					return nil
+				}
+				return fmt.Errorf("telegram: retry limit reached after %d attempts", maxRetries)
+			}
+		}),
+	}
+}
+
+// shouldRetry returns true if the error indicates we should retry within the
+// rclone pacer. This uses typed error inspection (via tgerr) rather than
+// brittle string matching, and handles FLOOD_WAIT by respecting the delay.
 func shouldRetry(err error) bool {
 	if err == nil {
 		return false
 	}
-	// Handle Telegram flood wait errors
-	errStr := err.Error()
-	return strings.Contains(errStr, "FLOOD_WAIT") ||
-		strings.Contains(errStr, "TIMEOUT") ||
-		strings.Contains(errStr, "connection") ||
-		strings.Contains(errStr, "Too Many Requests")
+	// Respect FLOOD_WAIT: the server told us to slow down.
+	if _, ok := tgerr.AsFloodWait(err); ok {
+		return true
+	}
+	// Retry well-known internal server errors.
+	if tgerr.Is(err, internalTGErrors...) {
+		return true
+	}
+	// Retry any non-Telegram-business error (network/transport issues).
+	if _, ok := tgerr.As(err); !ok {
+		return true
+	}
+	// Specific business errors that are retryable.
+	if tgerr.IsCode(err, 500, 503) {
+		return true
+	}
+	return false
 }
 
 // listFn is called from list for each file found
@@ -1490,6 +1763,47 @@ func (tr *telegramReader) startDownload() {
 	tr.pr = pr
 	tr.pw = pw
 
+	// Use the DC-aware client so transfers are routed to the file's storage DC.
+	// If the pool is not yet initialized fall back to the default client.
+	dcClient := tr.o.fs.tgClient
+	if tr.o.fs.pool != nil {
+		dcClient = tr.o.fs.pool.clientFor(dlCtx, tr.doc.DCID)
+	}
+
+	// Wrap in a takeout session if one is active, giving higher rate limits.
+	// The takeout middleware wraps every RPC call in InvokeWithTakeoutRequest.
+	if tr.o.fs.takeoutID != 0 {
+		takeoutID := tr.o.fs.takeoutID
+		dcClient = tg.NewClient(takeoutInvoker{
+			inner:     dcClient.Invoker(),
+			takeoutID: takeoutID,
+		})
+	}
+
+	// For full sequential downloads (offset==0, limit==-1) use gotd's
+	// downloader.Downloader.Parallel() for multi-threaded chunk fetching.
+	if offset == 0 && limit < 0 && tr.o.size > 0 {
+		numThreads := bestThreads(int(tr.o.size), tr.o.fs.opt.Threads)
+		fs.Debugf(tr.o, "telegramReader: parallel download (dc=%d, threads=%d)", tr.doc.DCID, numThreads)
+
+		go func() {
+			// pipeWriterAt bridges io.WriterAt -> sequential pipe writes.
+			// gotd writes chunks in offset order when called sequentially here.
+			_, err := downloader.NewDownloader().
+				WithPartSize(maxPartSizeDownload).
+				Download(dcClient, inputLocation).
+				WithThreads(numThreads).
+				Stream(dlCtx, pw)
+			if err != nil {
+				pw.CloseWithError(err)
+				return
+			}
+			pw.Close()
+		}()
+		return
+	}
+
+	// For partial/range downloads we fall back to the manual sequential loop.
 	go func() {
 		defer pw.Close()
 		var written int64
@@ -1519,7 +1833,7 @@ func (tr *telegramReader) startDownload() {
 			err := tr.o.fs.pacer.Call(func() (bool, error) {
 				var err error
 				fs.Debugf(tr.o, "telegramReader: downloading chunk offset=%d limit=%d", req.Offset, req.Limit)
-				chunk, err = tr.o.fs.tgClient.UploadGetFile(dlCtx, req)
+				chunk, err = dcClient.UploadGetFile(dlCtx, req)
 				if err != nil {
 					fs.Debugf(tr.o, "telegramReader: chunk download failed: %v", err)
 					return shouldRetry(err), err
@@ -1870,7 +2184,7 @@ func (o *Object) Update(ctx context.Context, in io.Reader, src fs.ObjectInfo, op
 	} else if size < 0 {
 		// Fallback for unknown size: buffer in memory
 		// Use a fresh uploader to avoid any shared state issues.
-		up := uploader.NewUploader(o.fs.tgClient).WithPartSize(partSize)
+		up := uploader.NewUploader(o.fs.tgClient).WithPartSize(partSize).WithThreads(o.fs.opt.Threads)
 
 		fs.Debugf(o, "Starting upload of %q (unknown size, buffering)", fullPath)
 		data, err = io.ReadAll(in)
@@ -1896,8 +2210,9 @@ func (o *Object) Update(ctx context.Context, in io.Reader, src fs.ObjectInfo, op
 			return nil
 		}
 
-		up := uploader.NewUploader(o.fs.tgClient).WithPartSize(partSize)
-		fs.Debugf(o, "Starting streaming upload of %q (size=%d, partSize=%d)", fullPath, size, partSize)
+		numThreads := bestThreads(int(size), o.fs.opt.Threads)
+		up := uploader.NewUploader(o.fs.tgClient).WithPartSize(partSize).WithThreads(numThreads)
+		fs.Debugf(o, "Starting streaming upload of %q (size=%d, partSize=%d, threads=%d)", fullPath, size, partSize, numThreads)
 
 		h := sha256.New()
 		tr := io.TeeReader(in, h)
