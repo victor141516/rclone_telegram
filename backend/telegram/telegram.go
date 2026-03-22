@@ -35,10 +35,15 @@ import (
 	"github.com/rclone/rclone/fs/config"
 	"github.com/rclone/rclone/fs/config/configmap"
 	"github.com/rclone/rclone/fs/config/configstruct"
+	"github.com/rclone/rclone/fs/config/obscure"
 	"github.com/rclone/rclone/fs/hash"
 	"github.com/rclone/rclone/lib/encoder"
 	"github.com/rclone/rclone/lib/pacer"
 )
+
+// errFound is a sentinel error used to short-circuit list() iteration
+// when the target object has been found (e.g. in NewObject).
+var errFound = errors.New("object found")
 
 const (
 	minSleep      = 100 * time.Millisecond
@@ -149,6 +154,7 @@ func init() {
 				Help:      "Two-factor authentication password, if enabled on your Telegram account.",
 				Sensitive: true,
 				Advanced:  true,
+				Hide:      fs.OptionHideBoth,
 			},
 			{
 				Name:      "session",
@@ -164,7 +170,7 @@ func init() {
 			},
 			{
 				Name:     "chat_id",
-				Help:     "Telegram Chat ID or Username.\n\nDefaults to 'Saved Messages' if blank. Can be a numeric ID, a @username, or the special value \"me\" to use Saved Messages explicitly.",
+				Help:     "Telegram Chat ID or Username.\n\nLeave blank to use 'Saved Messages'. Can be a numeric ID or a @username.",
 				Advanced: true,
 			},
 			{
@@ -271,6 +277,12 @@ func (p *dcPool) close() {
 	}
 }
 
+// messageEntry holds cached metadata for a single message/file.
+type messageEntry struct {
+	meta  *api.FileMetadata
+	msgID int
+}
+
 // Fs represents a remote telegram server (using Saved Messages)
 type Fs struct {
 	name      string            // name of this remote
@@ -283,6 +295,10 @@ type Fs struct {
 	pacer     *fs.Pacer         // pacer for rate limiting
 	peer      tg.InputPeerClass // Resolved peer for storage
 	takeoutID int64             // >0 if a takeout session is active
+
+	cacheMu    sync.RWMutex             // protects messageCache and cacheBuilt
+	msgCache   map[string]*messageEntry // path → message entry cache
+	cacheBuilt bool                     // true after the first full list() populates the cache
 }
 
 // Object describes a telegram file
@@ -542,12 +558,19 @@ func Config(ctx context.Context, name string, m configmap.Mapper, config fs.Conf
 
 	sessionStorage := &configSessionStorage{m: m}
 
-	// Create a debug logger for gotd to trace why OTP isn't sent
-	log, _ := zap.NewDevelopment()
+	// Only create a verbose gotd logger when rclone is in debug mode (-vv).
+	// Otherwise use a no-op logger to avoid flooding the output with
+	// gotd's internal debug messages.
+	var zapLogger *zap.Logger
+	if fs.GetConfig(ctx).LogLevel >= fs.LogLevelDebug {
+		zapLogger, _ = zap.NewDevelopment()
+	} else {
+		zapLogger = zap.NewNop()
+	}
 
 	client := telegram.NewClient(appID, appHash, telegram.Options{
 		SessionStorage: sessionStorage,
-		Logger:         log,
+		Logger:         zapLogger,
 		Device: telegram.DeviceConfig{
 			DeviceModel:    "rclone",
 			SystemVersion:  "unknown",
@@ -598,7 +621,27 @@ func Config(ctx context.Context, name string, m configmap.Mapper, config fs.Conf
 				}
 				time.Sleep(1 * time.Second)
 			}
-			errCh <- flowErr
+			// Signal completion to both the send_code handler (via errCh)
+			// and the code/password handlers (via global channels).
+			// The send_code handler may have already returned, so use
+			// non-blocking sends on errCh.
+			select {
+			case errCh <- flowErr:
+			default:
+			}
+			// After the send_code handler has returned, the code/password
+			// handlers wait on the global channels. Signal them too.
+			if flowErr != nil {
+				select {
+				case configErrCh <- flowErr:
+				default:
+				}
+			} else {
+				select {
+				case configStateCh <- "done":
+				default:
+				}
+			}
 		}()
 
 		// On send_code, we wait for the authenticator to ask for the code.
@@ -673,6 +716,26 @@ func Config(ctx context.Context, name string, m configmap.Mapper, config fs.Conf
 	case "password":
 		password := config.Result
 
+		// fs.ConfigPassword returns an obscured (encrypted) password via
+		// ChoosePassword → obscure.MustObscure. We must reveal it to get
+		// the plain-text password that Telegram's 2FA check expects.
+		if password != "" {
+			revealed, err := obscure.Reveal(password)
+			if err != nil {
+				// If reveal fails, the value might already be plain text
+				// (e.g. from a non-interactive frontend). Use as-is.
+				fs.Debugf(nil, "telegram: password reveal failed (using as-is): %v", err)
+			} else {
+				password = revealed
+			}
+		}
+
+		// 2FA password is mandatory — Telegram will reject an empty password
+		// with PASSWORD_HASH_INVALID. Do not allow the user to skip it.
+		if password == "" {
+			return fs.ConfigPassword("password", "config_password", "Password cannot be empty. Your account requires 2FA. Enter password:")
+		}
+
 		// Send password to the waiting authenticator
 		configPasswordCh <- password
 
@@ -691,6 +754,7 @@ func Config(ctx context.Context, name string, m configmap.Mapper, config fs.Conf
 
 	case "chat_menu":
 		return fs.ConfigChooseExclusiveFixed("chat_mode", "config_chat_mode", "How would you like to select the Chat ID?", []fs.OptionExample{
+			{Value: "", Help: "Use Saved Messages (your personal cloud storage)"},
 			{Value: "manual", Help: "Enter Chat ID or username manually"},
 			{Value: "search", Help: "Search for a group/channel by title"},
 			{Value: "browse", Help: "Browse all active groups and channels"},
@@ -738,7 +802,7 @@ func Config(ctx context.Context, name string, m configmap.Mapper, config fs.Conf
 
 				// Add "Saved Messages" as first option if no search
 				if searchQuery == "" {
-					choices = append(choices, fs.OptionExample{Value: "self", Help: "Saved Messages (Default)"})
+					choices = append(choices, fs.OptionExample{Value: "", Help: "Saved Messages (Default)"})
 				}
 
 				for _, c := range chats {
@@ -808,15 +872,14 @@ func Config(ctx context.Context, name string, m configmap.Mapper, config fs.Conf
 		return fs.ConfigChooseExclusiveFixed("chat_id", "config_chat_select", "Select the chat to use:", choices)
 
 	case "chat_id":
-		val := config.Result
-		if val == "self" || strings.EqualFold(val, "me") {
-			val = ""
-		}
-		m.Set("chat_id", val)
+		m.Set("chat_id", config.Result)
 		return nil, nil // Done
 
 	case "chat_mode":
 		switch config.Result {
+		case "":
+			m.Set("chat_id", "")
+			return nil, nil // Done — use Saved Messages
 		case "manual":
 			return fs.ConfigGoto("chat_manual")
 		case "search":
@@ -882,15 +945,6 @@ func (c *configAuthenticator) Code(ctx context.Context, sentCode *tg.AuthSentCod
 	// Wait for code from config state machine
 	select {
 	case code := <-configCodeCh:
-		// If we get the code, notify state machine we're proceeding
-		go func() {
-			// Small delay so SignIn/Password returns before we jump past the wait barrier
-			time.Sleep(1 * time.Second)
-			select {
-			case configStateCh <- "done":
-			default:
-			}
-		}()
 		return code, nil
 	case <-ctx.Done():
 		return "", ctx.Err()
@@ -917,7 +971,7 @@ func (f *Fs) String() string {
 
 // resolvePeer resolves the configured chat_id into a tg.InputPeerClass
 func (f *Fs) resolvePeer(ctx context.Context) error {
-	if f.opt.ChatID == "" || strings.EqualFold(f.opt.ChatID, "me") {
+	if f.opt.ChatID == "" {
 		f.peer = &tg.InputPeerSelf{}
 		return nil
 	}
@@ -1172,6 +1226,43 @@ func shouldRetry(err error) bool {
 	return false
 }
 
+// cacheGet looks up a file path in the in-memory cache.
+// Returns the entry and true if found, nil and false otherwise.
+func (f *Fs) cacheGet(filePath string) (*messageEntry, bool) {
+	f.cacheMu.RLock()
+	defer f.cacheMu.RUnlock()
+	if f.msgCache == nil {
+		return nil, false
+	}
+	e, ok := f.msgCache[filePath]
+	return e, ok
+}
+
+// cachePut stores a file path → message entry mapping in the cache.
+func (f *Fs) cachePut(filePath string, meta *api.FileMetadata, msgID int) {
+	f.cacheMu.Lock()
+	defer f.cacheMu.Unlock()
+	if f.msgCache == nil {
+		f.msgCache = make(map[string]*messageEntry)
+	}
+	f.msgCache[filePath] = &messageEntry{meta: meta, msgID: msgID}
+}
+
+// cacheDelete removes a file path from the cache.
+func (f *Fs) cacheDelete(filePath string) {
+	f.cacheMu.Lock()
+	defer f.cacheMu.Unlock()
+	delete(f.msgCache, filePath)
+}
+
+// cacheInvalidate clears the entire cache.
+func (f *Fs) cacheInvalidate() {
+	f.cacheMu.Lock()
+	defer f.cacheMu.Unlock()
+	f.msgCache = nil
+	f.cacheBuilt = false
+}
+
 // listFn is called from list for each file found
 type listFn func(remote string, meta *api.FileMetadata, msgID int, isDirectory bool) error
 
@@ -1297,6 +1388,9 @@ func (f *Fs) list(ctx context.Context, directory string, recursive bool, fn list
 				}
 			}
 
+			// Populate the in-memory cache with every file we see.
+			f.cachePut(meta.Path, meta, m.ID)
+
 			err := fn(remotePath, meta, m.ID, false)
 			if err != nil {
 				return err
@@ -1306,6 +1400,14 @@ func (f *Fs) list(ctx context.Context, directory string, recursive bool, fn list
 		if len(messages) < limit {
 			break
 		}
+	}
+
+	// If we scanned the root directory (no prefix filter), mark the cache
+	// as fully built so subsequent NewObject calls can skip the scan.
+	if dirPrefix == "" {
+		f.cacheMu.Lock()
+		f.cacheBuilt = true
+		f.cacheMu.Unlock()
 	}
 
 	return nil
@@ -1410,12 +1512,34 @@ func (f *Fs) NewObject(ctx context.Context, remote string) (fs.Object, error) {
 		fullPath = path.Join(f.root, remote)
 	}
 	fullPath = f.opt.Enc.FromStandardPath(fullPath)
+
+	// Fast path: check the in-memory cache first.
+	if entry, ok := f.cacheGet(fullPath); ok {
+		return &Object{
+			fs:        f,
+			remote:    remote,
+			size:      entry.meta.Size,
+			modTime:   entry.meta.GetModTime(),
+			sha256sum: entry.meta.SHA256,
+			msgID:     entry.msgID,
+		}, nil
+	}
+
+	// If the cache has been fully built (a complete list() already ran),
+	// a cache miss means the file does not exist — no need to scan again.
+	f.cacheMu.RLock()
+	built := f.cacheBuilt
+	f.cacheMu.RUnlock()
+	if built {
+		return nil, fs.ErrorObjectNotFound
+	}
+
+	// Slow path: scan messages to find the file.
 	dir := path.Dir(fullPath)
 	if dir == "." {
 		dir = ""
 	}
 
-	// Search for the file
 	var found *Object
 
 	err := f.list(ctx, dir, false, func(remoteName string, meta *api.FileMetadata, msgID int, isDirectory bool) error {
@@ -1432,11 +1556,12 @@ func (f *Fs) NewObject(ctx context.Context, remote string) (fs.Object, error) {
 				mimeType:  "",
 				msgID:     msgID,
 			}
+			return errFound // short-circuit: stop scanning remaining messages
 		}
 		return nil
 	})
 
-	if err != nil {
+	if err != nil && err != errFound {
 		return nil, err
 	}
 	if found == nil {
@@ -1487,7 +1612,8 @@ func (f *Fs) Rmdir(ctx context.Context, dir string) error {
 	return nil
 }
 
-// Purge deletes all the files and directories for a path
+// Purge deletes all the files and directories for a path.
+// Invalidates the message cache since bulk deletions change the index.
 func (f *Fs) Purge(ctx context.Context, dir string) error {
 	fullDir := dir
 	if f.root != "" {
@@ -1523,6 +1649,10 @@ func (f *Fs) Purge(ctx context.Context, dir string) error {
 		}
 		return false, nil
 	})
+	if err == nil {
+		// Invalidate the entire cache after a bulk delete.
+		f.cacheInvalidate()
+	}
 	return err
 }
 
@@ -1636,6 +1766,15 @@ func (f *Fs) Copy(ctx context.Context, src fs.Object, remote string) (fs.Object,
 		sha256sum: srcObj.sha256sum,
 		msgID:     newMsgID,
 	}
+
+	// Update the cache with the new copy.
+	copyMeta := &api.FileMetadata{
+		Path:   fullPath,
+		Size:   srcObj.size,
+		SHA256: srcObj.sha256sum,
+	}
+	copyMeta.SetModTime(srcObj.modTime)
+	f.cachePut(fullPath, copyMeta, newMsgID)
 
 	return dstObj, nil
 }
@@ -2322,6 +2461,9 @@ func (o *Object) Update(ctx context.Context, in io.Reader, src fs.ObjectInfo, op
 	o.mimeType = mimeType
 	o.sha256sum = sha256Hash
 
+	// Update the cache with the new message entry.
+	o.fs.cachePut(fullPath, meta, o.msgID)
+
 	return nil
 }
 
@@ -2331,7 +2473,7 @@ func (o *Object) Remove(ctx context.Context) error {
 		return errors.New("can't remove: object not fully initialized")
 	}
 
-	return o.fs.pacer.Call(func() (bool, error) {
+	err := o.fs.pacer.Call(func() (bool, error) {
 		fs.Debugf(o, "API call: deleteMessages (Remove) msgID=%d", o.msgID)
 		err := o.fs.deleteMessages(ctx, []int{o.msgID})
 		if err != nil {
@@ -2339,6 +2481,16 @@ func (o *Object) Remove(ctx context.Context) error {
 		}
 		return false, nil
 	})
+	if err == nil {
+		// Remove the deleted file from the cache.
+		fullPath := o.remote
+		if o.fs.root != "" {
+			fullPath = path.Join(o.fs.root, o.remote)
+		}
+		fullPath = o.fs.opt.Enc.FromStandardPath(fullPath)
+		o.fs.cacheDelete(fullPath)
+	}
+	return err
 }
 
 // MimeType of an Object if known, "" otherwise
