@@ -15,14 +15,19 @@ import (
 	"io"
 	"path"
 	"strings"
+	"sync"
 	"time"
 
+	"github.com/cenkalti/backoff/v4"
+	"github.com/gotd/td/bin"
 	"github.com/gotd/td/crypto"
 	"github.com/gotd/td/session"
 	"github.com/gotd/td/telegram"
 	"github.com/gotd/td/telegram/auth"
+	"github.com/gotd/td/telegram/downloader"
 	"github.com/gotd/td/telegram/uploader"
 	"github.com/gotd/td/tg"
+	"github.com/gotd/td/tgerr"
 	"go.uber.org/zap"
 
 	"github.com/rclone/rclone/backend/telegram/api"
@@ -30,17 +35,95 @@ import (
 	"github.com/rclone/rclone/fs/config"
 	"github.com/rclone/rclone/fs/config/configmap"
 	"github.com/rclone/rclone/fs/config/configstruct"
+	"github.com/rclone/rclone/fs/config/obscure"
 	"github.com/rclone/rclone/fs/hash"
 	"github.com/rclone/rclone/lib/encoder"
 	"github.com/rclone/rclone/lib/pacer"
 )
+
+// errFound is a sentinel error used to short-circuit list() iteration
+// when the target object has been found (e.g. in NewObject).
+var errFound = errors.New("object found")
 
 const (
 	minSleep      = 100 * time.Millisecond
 	maxSleep      = 30 * time.Second
 	decayConstant = 1                  // bigger = slower decay, exponential
 	maxFileSize   = 2000 * 1024 * 1024 // 2 GB Telegram limit
+
+	// maxPartSizeDownload is the maximum chunk size for download.getFile requests.
+	// Per Telegram API docs this must be 1 MB (and must be a multiple of 4 KB).
+	maxPartSizeDownload = 1024 * 1024
+
+	// defaultPoolSize is the number of connections per DC in the pool.
+	defaultPoolSize = 2
+
+	// reconnectTimeout controls the maximum elapsed time for exponential reconnect backoff.
+	reconnectTimeout = 5 * time.Minute
 )
+
+// threadsLevels maps file size to optimal thread count, inspired by TDL.
+// Small files incur too much coordination overhead with many threads.
+var threadsLevels = []struct {
+	threads int
+	size    int64
+}{
+	{1, 1 << 20},  // < 1 MB:  1 thread
+	{2, 5 << 20},  // < 5 MB:  2 threads
+	{4, 20 << 20}, // < 20 MB: 4 threads
+	{8, 50 << 20}, // < 50 MB: 8 threads
+}
+
+// bestThreads returns the optimal number of download/upload threads for the
+// given file size, capped to max threads (from Options.Threads).
+func bestThreads(size, max int) int {
+	if max <= 0 {
+		max = 4
+	}
+	for _, level := range threadsLevels {
+		if size < int(level.size) {
+			if level.threads < max {
+				return level.threads
+			}
+			return max
+		}
+	}
+	return max
+}
+
+// takeoutInvoker wraps a tg.Invoker so that all RPC calls are routed through
+// an active takeout session (InvokeWithTakeoutRequest) for higher rate limits.
+// This mirrors the technique used in TDL (core/middlewares/takeout/middleware.go).
+type takeoutInvoker struct {
+	inner     tg.Invoker
+	takeoutID int64
+}
+
+// takeoutEncoderObject wraps a bin.Encoder so it also satisfies bin.Object
+// (which requires both Encode and Decode). The Decode is a no-op because
+// InvokeWithTakeoutRequest wraps an encoder; the actual response is decoded
+// by the next invoker in the chain.
+type takeoutEncoderObject struct{ bin.Encoder }
+
+func (takeoutEncoderObject) Decode(_ *bin.Buffer) error { return nil }
+
+func (t takeoutInvoker) Invoke(ctx context.Context, input bin.Encoder, output bin.Decoder) error {
+	return t.inner.Invoke(ctx, &tg.InvokeWithTakeoutRequest{
+		TakeoutID: t.takeoutID,
+		Query:     takeoutEncoderObject{input},
+	}, output)
+}
+
+// internalTGErrors are Telegram server-side errors that should be retried
+// (from TDL's retry middleware).
+var internalTGErrors = []string{
+	"Timedout",
+	"No workers running",
+	"RPC_CALL_FAIL",
+	"RPC_MCGET_FAIL",
+	"WORKER_BUSY_TOO_LONG_RETRY",
+	"memory limit exit",
+}
 
 // Register with Fs
 func init() {
@@ -71,6 +154,7 @@ func init() {
 				Help:      "Two-factor authentication password, if enabled on your Telegram account.",
 				Sensitive: true,
 				Advanced:  true,
+				Hide:      fs.OptionHideBoth,
 			},
 			{
 				Name:      "session",
@@ -86,12 +170,30 @@ func init() {
 			},
 			{
 				Name:     "chat_id",
-				Help:     "Telegram Chat ID or Username.\n\nDefaults to 'Saved Messages' if blank. Can be a numeric ID or a @username.",
+				Help:     "Telegram Chat ID or Username.\n\nLeave blank to use 'Saved Messages'. Can be a numeric ID or a @username.",
 				Advanced: true,
 			},
 			{
 				Name:     "no_metadata",
 				Help:     "Disable rclone metadata in message captions.\n\nFiles will be listed by their Telegram filename. Directories are not supported in this mode.",
+				Default:  false,
+				Advanced: true,
+			},
+			{
+				Name:     "threads",
+				Help:     "Maximum number of parallel upload/download threads per file.\n\nHigher values improve throughput for large files but use more memory.\nSet to 0 to use auto-selection based on file size.",
+				Default:  4,
+				Advanced: true,
+			},
+			{
+				Name:     "pool_size",
+				Help:     "Number of connections to maintain per Telegram datacenter.\n\nIncreasing this can improve throughput when transferring many files concurrently.",
+				Default:  defaultPoolSize,
+				Advanced: true,
+			},
+			{
+				Name:     "takeout",
+				Help:     "Enable Telegram takeout mode for downloads.\n\nWhen enabled, downloads are wrapped in a takeout session which grants higher rate limits for file access. Useful when downloading many files or from accounts with Premium.\n\nNote: Takeout sessions are only available for the account owner.",
 				Default:  false,
 				Advanced: true,
 			},
@@ -109,28 +211,94 @@ func init() {
 
 // Options defines the configuration for this backend
 type Options struct {
-	AppID     int                  `config:"api_id"`
-	AppHash   string               `config:"api_hash"`
-	Phone     string               `config:"phone"`
-	Password  string               `config:"password"`
-	Session   string               `config:"session"`
-	ChunkSize fs.SizeSuffix        `config:"chunk_size"`
-	Enc       encoder.MultiEncoder `config:"encoding"`
-	ChatID    string               `config:"chat_id"`
-	NoMetadata bool                `config:"no_metadata"`
+	AppID      int                  `config:"api_id"`
+	AppHash    string               `config:"api_hash"`
+	Phone      string               `config:"phone"`
+	Password   string               `config:"password"`
+	Session    string               `config:"session"`
+	ChunkSize  fs.SizeSuffix        `config:"chunk_size"`
+	Enc        encoder.MultiEncoder `config:"encoding"`
+	ChatID     string               `config:"chat_id"`
+	NoMetadata bool                 `config:"no_metadata"`
+	Threads    int                  `config:"threads"`
+	PoolSize   int                  `config:"pool_size"`
+	Takeout    bool                 `config:"takeout"`
+}
+
+// dcPool manages per-DC connection pools for optimized file transfers.
+// Each entry holds a CloseInvoker that multiplexes connections to one DC.
+type dcPool struct {
+	mu       sync.Mutex
+	client   *telegram.Client
+	invokers map[int]telegram.CloseInvoker
+	size     int64
+}
+
+func newDCPool(client *telegram.Client, size int64) *dcPool {
+	return &dcPool{
+		client:   client,
+		invokers: make(map[int]telegram.CloseInvoker),
+		size:     size,
+	}
+}
+
+// clientFor returns a *tg.Client connected to the given DC.
+// For the current DC it creates a Pool; for remote DCs it uses DC().
+func (p *dcPool) clientFor(ctx context.Context, dcID int) *tg.Client {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	if inv, ok := p.invokers[dcID]; ok {
+		return tg.NewClient(inv)
+	}
+
+	// Lazy-init the pool/DC connection
+	currentDC := p.client.Config().ThisDC
+	var inv telegram.CloseInvoker
+	var err error
+	if dcID == currentDC {
+		inv, err = p.client.Pool(p.size)
+	} else {
+		inv, err = p.client.DC(ctx, dcID, p.size)
+	}
+	if err != nil {
+		// Degrade gracefully: fall back to the default client
+		return p.client.API()
+	}
+	p.invokers[dcID] = inv
+	return tg.NewClient(inv)
+}
+
+func (p *dcPool) close() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, inv := range p.invokers {
+		_ = inv.Close()
+	}
+}
+
+// messageEntry holds cached metadata for a single message/file.
+type messageEntry struct {
+	meta  *api.FileMetadata
+	msgID int
 }
 
 // Fs represents a remote telegram server (using Saved Messages)
 type Fs struct {
-	name     string            // name of this remote
-	root     string            // the path we are working on if any
-	opt      Options           // parsed options
-	ci       *fs.ConfigInfo    // global config
-	features *fs.Features      // optional features
-	client   *telegram.Client  // gotd/td client
-	tgClient *tg.Client        // Telegram RPC caller
-	pacer    *fs.Pacer         // pacer for rate limiting
-	peer     tg.InputPeerClass // Resolved peer for storage
+	name      string            // name of this remote
+	root      string            // the path we are working on if any
+	opt       Options           // parsed options
+	features  *fs.Features      // optional features
+	client    *telegram.Client  // gotd/td client
+	tgClient  *tg.Client        // Telegram RPC caller (default DC)
+	pool      *dcPool           // per-DC connection pool for parallel transfers
+	pacer     *fs.Pacer         // pacer for rate limiting
+	peer      tg.InputPeerClass // Resolved peer for storage
+	takeoutID int64             // >0 if a takeout session is active
+
+	cacheMu    sync.RWMutex             // protects messageCache and cacheBuilt
+	msgCache   map[string]*messageEntry // path → message entry cache
+	cacheBuilt bool                     // true after the first full list() populates the cache
 }
 
 // Object describes a telegram file
@@ -142,6 +310,27 @@ type Object struct {
 	mimeType  string    // MIME type of the object
 	sha256sum string    // SHA-256 hash if available
 	msgID     int       // Telegram message ID containing this file
+}
+
+// telegramReader is an io.ReadCloser returned by Object.Open() that also
+// implements fs.RangeSeeker. Implementing RangeSeeker allows the VFS
+// chunkedreader (fs/chunkedreader/sequential.go) to reposition the stream
+// in-place without calling Object.Open() again — avoiding the extra
+// MessagesGetMessages round-trip on every seek. This makes random-access
+// workloads like video timeline scrubbing efficient.
+type telegramReader struct {
+	ctx context.Context // base context (from Open caller)
+	o   *Object
+	doc *tg.Document // document ref fetched once in Open(), reused across seeks
+
+	mu     sync.Mutex         // protects all mutable fields below
+	cancel context.CancelFunc // cancels the current download goroutine; never nil after startDownload
+	pr     *io.PipeReader     // read end of the active download pipe; nil when not yet started / after seek
+	pw     *io.PipeWriter     // write end; kept to allow closing from RangeSeek/Close
+	closed bool               // true after Close() is called
+
+	offset int64 // logical byte offset the next download will start from
+	limit  int64 // bytes remaining to deliver to the caller; -1 = until EOF
 }
 
 // ------------------------------------------------------------
@@ -166,12 +355,9 @@ func NewFs(ctx context.Context, name, root string, m configmap.Mapper) (fs.Fs, e
 		return nil, err
 	}
 
-	ci := fs.GetConfig(ctx)
-
 	f := &Fs{
 		name:  name,
 		opt:   *opt,
-		ci:    ci,
 		pacer: fs.NewPacer(ctx, pacer.NewDefault(pacer.MinSleep(minSleep), pacer.MaxSleep(maxSleep), pacer.DecayConstant(decayConstant))),
 	}
 	f.setRoot(root)
@@ -179,14 +365,36 @@ func NewFs(ctx context.Context, name, root string, m configmap.Mapper) (fs.Fs, e
 	f.features = (&fs.Features{
 		ReadMimeType: true,
 		SlowHash:     true,
+		// Telegram's upload.getFile API operates in 1 MiB internal blocks;
+		// requesting larger chunks from the VFS would cause excessive
+		// pre-fetching via the async reader without any performance benefit.
+		// Capping the VFS read chunk size at 1 MiB matches Telegram's natural
+		// transfer unit and ensures the async reader fills quickly.
+		MaxReadChunkSize: 1 * 1024 * 1024,
 	}).Fill(ctx, f)
 
 	// Set up session storage
 	sessionStorage := &configSessionStorage{m: m}
 
-	// Create the Telegram client
+	// Build default middlewares: retry → recovery (with exponential backoff).
+	// These are applied to every RPC call on the client.
+	defMiddlewares := newDefaultMiddlewares(ctx)
+
+	// Create the Telegram client with proper production configuration
+	// (reconnection backoff, retry intervals, dial timeout, middlewares).
 	f.client = telegram.NewClient(opt.AppID, opt.AppHash, telegram.Options{
 		SessionStorage: sessionStorage,
+		ReconnectionBackoff: func() backoff.BackOff {
+			b := backoff.NewExponentialBackOff()
+			b.Multiplier = 1.1
+			b.MaxElapsedTime = reconnectTimeout
+			b.MaxInterval = 10 * time.Second
+			return b
+		},
+		RetryInterval: 5 * time.Second,
+		MaxRetries:    5,
+		DialTimeout:   10 * time.Second,
+		Middlewares:   defMiddlewares,
 	})
 
 	// Connect and authenticate
@@ -217,12 +425,28 @@ func NewFs(ctx context.Context, name, root string, m configmap.Mapper) (fs.Fs, e
 	return f, nil
 }
 
-// connect establishes the client connection and verifies authentication
+// connect establishes the client connection and verifies authentication.
+// After a successful auth check it also initialises the DC pool.
 func (f *Fs) connect(ctx context.Context) error {
 	ch := make(chan error, 1)
 
 	bgCtx, cancel := context.WithCancel(context.Background())
-	f.features.Shutdown = func(ctx context.Context) error {
+	f.features.Shutdown = func(shutCtx context.Context) error {
+		// Finish any active takeout session cleanly before disconnecting.
+		if f.takeoutID != 0 {
+			finishReq := &tg.AccountFinishTakeoutSessionRequest{Success: true}
+			finishReq.SetFlags()
+			if _, err := f.tgClient.AccountFinishTakeoutSession(shutCtx, finishReq); err != nil {
+				fs.Logf(f, "telegram: could not finish takeout session: %v", err)
+			} else {
+				fs.Debugf(f, "telegram: takeout session finished (id=%d)", f.takeoutID)
+			}
+			f.takeoutID = 0
+		}
+		// Shut down the DC pool before stopping the client.
+		if f.pool != nil {
+			f.pool.close()
+		}
 		cancel()
 		return nil
 	}
@@ -231,6 +455,7 @@ func (f *Fs) connect(ctx context.Context) error {
 		err := f.client.Run(bgCtx, func(cCtx context.Context) error {
 			f.tgClient = f.client.API()
 
+			fs.Debugf(f, "API call: Auth.Status")
 			status, err := f.client.Auth().Status(cCtx)
 			if err != nil {
 				ch <- fmt.Errorf("auth status: %w", err)
@@ -240,6 +465,29 @@ func (f *Fs) connect(ctx context.Context) error {
 			if !status.Authorized {
 				ch <- errors.New("not authenticated. Please run `rclone config reconnect telegram:` to authenticate")
 				return nil
+			}
+
+			// Initialise the DC pool now that we have an active client.
+			poolSize := int64(f.opt.PoolSize)
+			if poolSize <= 0 {
+				poolSize = defaultPoolSize
+			}
+			f.pool = newDCPool(f.client, poolSize)
+
+			// Optionally start a takeout session for higher download rate limits.
+			if f.opt.Takeout {
+				req := &tg.AccountInitTakeoutSessionRequest{
+					Files:       true,
+					FileMaxSize: 4000 * 1024 * 1024, // 4 GB
+				}
+				req.SetFlags()
+				session, err := f.tgClient.AccountInitTakeoutSession(cCtx, req)
+				if err != nil {
+					fs.Logf(f, "telegram: could not start takeout session: %v (continuing without takeout)", err)
+				} else {
+					f.takeoutID = session.ID
+					fs.Debugf(f, "telegram: takeout session started (id=%d)", f.takeoutID)
+				}
 			}
 
 			ch <- nil
@@ -310,12 +558,19 @@ func Config(ctx context.Context, name string, m configmap.Mapper, config fs.Conf
 
 	sessionStorage := &configSessionStorage{m: m}
 
-	// Create a debug logger for gotd to trace why OTP isn't sent
-	log, _ := zap.NewDevelopment()
+	// Only create a verbose gotd logger when rclone is in debug mode (-vv).
+	// Otherwise use a no-op logger to avoid flooding the output with
+	// gotd's internal debug messages.
+	var zapLogger *zap.Logger
+	if fs.GetConfig(ctx).LogLevel >= fs.LogLevelDebug {
+		zapLogger, _ = zap.NewDevelopment()
+	} else {
+		zapLogger = zap.NewNop()
+	}
 
 	client := telegram.NewClient(appID, appHash, telegram.Options{
 		SessionStorage: sessionStorage,
-		Logger:         log,
+		Logger:         zapLogger,
 		Device: telegram.DeviceConfig{
 			DeviceModel:    "rclone",
 			SystemVersion:  "unknown",
@@ -340,6 +595,7 @@ func Config(ctx context.Context, name string, m configmap.Mapper, config fs.Conf
 			// retry client.Run until it stabilizes and succeeds
 			for retries := 0; retries < 5; retries++ {
 				flowErr = client.Run(ctx, func(cCtx context.Context) error {
+					fs.Debugf(nil, "API call: Auth.Status (config send_code)")
 					status, err := client.Auth().Status(cCtx)
 					if err != nil {
 						return err
@@ -365,7 +621,27 @@ func Config(ctx context.Context, name string, m configmap.Mapper, config fs.Conf
 				}
 				time.Sleep(1 * time.Second)
 			}
-			errCh <- flowErr
+			// Signal completion to both the send_code handler (via errCh)
+			// and the code/password handlers (via global channels).
+			// The send_code handler may have already returned, so use
+			// non-blocking sends on errCh.
+			select {
+			case errCh <- flowErr:
+			default:
+			}
+			// After the send_code handler has returned, the code/password
+			// handlers wait on the global channels. Signal them too.
+			if flowErr != nil {
+				select {
+				case configErrCh <- flowErr:
+				default:
+				}
+			} else {
+				select {
+				case configStateCh <- "done":
+				default:
+				}
+			}
 		}()
 
 		// On send_code, we wait for the authenticator to ask for the code.
@@ -398,6 +674,7 @@ func Config(ctx context.Context, name string, m configmap.Mapper, config fs.Conf
 			errCh := make(chan error, 1)
 			go func() {
 				err := client.Run(ctx, func(cCtx context.Context) error {
+					fs.Debugf(nil, "API call: Auth.ResendCode phone=%q", phone)
 					_, err := client.Auth().ResendCode(cCtx, phone, codeHash)
 					return err
 				})
@@ -439,6 +716,26 @@ func Config(ctx context.Context, name string, m configmap.Mapper, config fs.Conf
 	case "password":
 		password := config.Result
 
+		// fs.ConfigPassword returns an obscured (encrypted) password via
+		// ChoosePassword → obscure.MustObscure. We must reveal it to get
+		// the plain-text password that Telegram's 2FA check expects.
+		if password != "" {
+			revealed, err := obscure.Reveal(password)
+			if err != nil {
+				// If reveal fails, the value might already be plain text
+				// (e.g. from a non-interactive frontend). Use as-is.
+				fs.Debugf(nil, "telegram: password reveal failed (using as-is): %v", err)
+			} else {
+				password = revealed
+			}
+		}
+
+		// 2FA password is mandatory — Telegram will reject an empty password
+		// with PASSWORD_HASH_INVALID. Do not allow the user to skip it.
+		if password == "" {
+			return fs.ConfigPassword("password", "config_password", "Password cannot be empty. Your account requires 2FA. Enter password:")
+		}
+
 		// Send password to the waiting authenticator
 		configPasswordCh <- password
 
@@ -457,6 +754,7 @@ func Config(ctx context.Context, name string, m configmap.Mapper, config fs.Conf
 
 	case "chat_menu":
 		return fs.ConfigChooseExclusiveFixed("chat_mode", "config_chat_mode", "How would you like to select the Chat ID?", []fs.OptionExample{
+			{Value: "", Help: "Use Saved Messages (your personal cloud storage)"},
 			{Value: "manual", Help: "Enter Chat ID or username manually"},
 			{Value: "search", Help: "Search for a group/channel by title"},
 			{Value: "browse", Help: "Browse all active groups and channels"},
@@ -504,7 +802,7 @@ func Config(ctx context.Context, name string, m configmap.Mapper, config fs.Conf
 
 				// Add "Saved Messages" as first option if no search
 				if searchQuery == "" {
-					choices = append(choices, fs.OptionExample{Value: "self", Help: "Saved Messages (Default)"})
+					choices = append(choices, fs.OptionExample{Value: "", Help: "Saved Messages (Default)"})
 				}
 
 				for _, c := range chats {
@@ -574,15 +872,14 @@ func Config(ctx context.Context, name string, m configmap.Mapper, config fs.Conf
 		return fs.ConfigChooseExclusiveFixed("chat_id", "config_chat_select", "Select the chat to use:", choices)
 
 	case "chat_id":
-		val := config.Result
-		if val == "self" {
-			val = ""
-		}
-		m.Set("chat_id", val)
+		m.Set("chat_id", config.Result)
 		return nil, nil // Done
 
 	case "chat_mode":
 		switch config.Result {
+		case "":
+			m.Set("chat_id", "")
+			return nil, nil // Done — use Saved Messages
 		case "manual":
 			return fs.ConfigGoto("chat_manual")
 		case "search":
@@ -591,7 +888,7 @@ func Config(ctx context.Context, name string, m configmap.Mapper, config fs.Conf
 			return fs.ConfigGoto("chat_browse")
 		}
 		return fs.ConfigGoto("chat_menu")
-}
+	}
 
 	return nil, fmt.Errorf("unknown state %q", config.State)
 }
@@ -648,15 +945,6 @@ func (c *configAuthenticator) Code(ctx context.Context, sentCode *tg.AuthSentCod
 	// Wait for code from config state machine
 	select {
 	case code := <-configCodeCh:
-		// If we get the code, notify state machine we're proceeding
-		go func() {
-			// Small delay so SignIn/Password returns before we jump past the wait barrier
-			time.Sleep(1 * time.Second)
-			select {
-			case configStateCh <- "done":
-			default:
-			}
-		}()
 		return code, nil
 	case <-ctx.Done():
 		return "", ctx.Err()
@@ -692,6 +980,7 @@ func (f *Fs) resolvePeer(ctx context.Context) error {
 		// Try resolving as username if it starts with @
 		if strings.HasPrefix(f.opt.ChatID, "@") {
 			username := strings.TrimPrefix(f.opt.ChatID, "@")
+			fs.Debugf(f, "API call: ContactsResolveUsername username=%q", username)
 			res, err := f.tgClient.ContactsResolveUsername(ctx, &tg.ContactsResolveUsernameRequest{Username: username})
 			if err != nil {
 				return shouldRetry(err), err
@@ -731,6 +1020,7 @@ func (f *Fs) resolvePeer(ctx context.Context) error {
 			// This is necessary because we need the AccessHash
 			limit := 100
 			for {
+				fs.Debugf(f, "API call: MessagesGetDialogs limit=%d", limit)
 				res, err := f.tgClient.MessagesGetDialogs(ctx, &tg.MessagesGetDialogsRequest{
 					Limit:      limit,
 					OffsetPeer: &tg.InputPeerEmpty{},
@@ -797,6 +1087,7 @@ func (f *Fs) getMessages(ctx context.Context, ids []int) (tg.MessagesMessagesCla
 
 	switch p := f.peer.(type) {
 	case *tg.InputPeerChannel:
+		fs.Debugf(f, "API call: ChannelsGetMessages ids=%v", ids)
 		return f.tgClient.ChannelsGetMessages(ctx, &tg.ChannelsGetMessagesRequest{
 			Channel: &tg.InputChannel{
 				ChannelID:  p.ChannelID,
@@ -805,6 +1096,7 @@ func (f *Fs) getMessages(ctx context.Context, ids []int) (tg.MessagesMessagesCla
 			ID: inputMessages,
 		})
 	default:
+		fs.Debugf(f, "API call: MessagesGetMessages ids=%v", ids)
 		return f.tgClient.MessagesGetMessages(ctx, inputMessages)
 	}
 }
@@ -813,6 +1105,7 @@ func (f *Fs) getMessages(ctx context.Context, ids []int) (tg.MessagesMessagesCla
 func (f *Fs) deleteMessages(ctx context.Context, ids []int) error {
 	switch p := f.peer.(type) {
 	case *tg.InputPeerChannel:
+		fs.Debugf(f, "API call: ChannelsDeleteMessages ids=%v", ids)
 		_, err := f.tgClient.ChannelsDeleteMessages(ctx, &tg.ChannelsDeleteMessagesRequest{
 			Channel: &tg.InputChannel{
 				ChannelID:  p.ChannelID,
@@ -822,6 +1115,7 @@ func (f *Fs) deleteMessages(ctx context.Context, ids []int) error {
 		})
 		return err
 	default:
+		fs.Debugf(f, "API call: MessagesDeleteMessages ids=%v", ids)
 		_, err := f.tgClient.MessagesDeleteMessages(ctx, &tg.MessagesDeleteMessagesRequest{
 			ID:     ids,
 			Revoke: true,
@@ -849,17 +1143,124 @@ func (f *Fs) Hashes() hash.Set {
 // Listing
 // ------------------------------------------------------------
 
-// shouldRetry returns true if the error indicates we should retry
+// newDefaultMiddlewares returns the default set of telegram.Middleware to apply
+// to every RPC call: recovery (exponential backoff on transport errors) and
+// retry (for known Telegram server-side internal errors).
+// This mirrors the approach used by TDL (tclient/tclient.go).
+func newDefaultMiddlewares(ctx context.Context) []telegram.Middleware {
+	bo := backoff.NewExponentialBackOff()
+	bo.Multiplier = 1.1
+	bo.MaxElapsedTime = reconnectTimeout
+	bo.MaxInterval = 10 * time.Second
+
+	return []telegram.Middleware{
+		// Recovery: retry any non-Telegram-business error (network failures, etc.)
+		// with exponential backoff — stops only on context cancellation.
+		telegram.MiddlewareFunc(func(next tg.Invoker) telegram.InvokeFunc {
+			return func(rpcCtx context.Context, input bin.Encoder, output bin.Decoder) error {
+				return backoff.RetryNotify(func() error {
+					if err := next.Invoke(rpcCtx, input, output); err != nil {
+						// Stop retrying if context is cancelled.
+						select {
+						case <-ctx.Done():
+							return backoff.Permanent(err)
+						case <-rpcCtx.Done():
+							return backoff.Permanent(err)
+						default:
+						}
+						// Only retry non-Telegram-business errors (transport/network).
+						if _, ok := tgerr.As(err); ok {
+							return backoff.Permanent(err)
+						}
+						return err
+					}
+					return nil
+				}, bo, func(err error, d time.Duration) {
+					fs.Debugf(nil, "telegram: connection recovery backoff %v: %v", d, err)
+				})
+			}
+		}),
+		// Retry: retry known internal Telegram server errors up to 5 times.
+		telegram.MiddlewareFunc(func(next tg.Invoker) telegram.InvokeFunc {
+			return func(rpcCtx context.Context, input bin.Encoder, output bin.Decoder) error {
+				const maxRetries = 5
+				for attempt := 0; attempt < maxRetries; attempt++ {
+					if err := next.Invoke(rpcCtx, input, output); err != nil {
+						if tgerr.Is(err, internalTGErrors...) {
+							fs.Debugf(nil, "telegram: internal error retry %d/%d: %v", attempt+1, maxRetries, err)
+							continue
+						}
+						return err
+					}
+					return nil
+				}
+				return fmt.Errorf("telegram: retry limit reached after %d attempts", maxRetries)
+			}
+		}),
+	}
+}
+
+// shouldRetry returns true if the error indicates we should retry within the
+// rclone pacer. This uses typed error inspection (via tgerr) rather than
+// brittle string matching, and handles FLOOD_WAIT by respecting the delay.
 func shouldRetry(err error) bool {
 	if err == nil {
 		return false
 	}
-	// Handle Telegram flood wait errors
-	errStr := err.Error()
-	return strings.Contains(errStr, "FLOOD_WAIT") ||
-		strings.Contains(errStr, "TIMEOUT") ||
-		strings.Contains(errStr, "connection") ||
-		strings.Contains(errStr, "Too Many Requests")
+	// Respect FLOOD_WAIT: the server told us to slow down.
+	if _, ok := tgerr.AsFloodWait(err); ok {
+		return true
+	}
+	// Retry well-known internal server errors.
+	if tgerr.Is(err, internalTGErrors...) {
+		return true
+	}
+	// Retry any non-Telegram-business error (network/transport issues).
+	if _, ok := tgerr.As(err); !ok {
+		return true
+	}
+	// Specific business errors that are retryable.
+	if tgerr.IsCode(err, 500, 503) {
+		return true
+	}
+	return false
+}
+
+// cacheGet looks up a file path in the in-memory cache.
+// Returns the entry and true if found, nil and false otherwise.
+func (f *Fs) cacheGet(filePath string) (*messageEntry, bool) {
+	f.cacheMu.RLock()
+	defer f.cacheMu.RUnlock()
+	if f.msgCache == nil {
+		return nil, false
+	}
+	e, ok := f.msgCache[filePath]
+	return e, ok
+}
+
+// cachePut stores a file path → message entry mapping in the cache.
+func (f *Fs) cachePut(filePath string, meta *api.FileMetadata, msgID int) {
+	f.cacheMu.Lock()
+	defer f.cacheMu.Unlock()
+	if f.msgCache == nil {
+		f.msgCache = make(map[string]*messageEntry)
+	}
+	f.msgCache[filePath] = &messageEntry{meta: meta, msgID: msgID}
+}
+
+// cacheDelete removes a file path from the cache.
+func (f *Fs) cacheDelete(filePath string) {
+	f.cacheMu.Lock()
+	defer f.cacheMu.Unlock()
+	delete(f.msgCache, filePath)
+}
+
+// cacheInvalidate clears the entire cache.
+func (f *Fs) cacheInvalidate() {
+	f.cacheMu.Lock()
+	defer f.cacheMu.Unlock()
+	f.msgCache = nil
+	f.cacheBuilt = false
 }
 
 // listFn is called from list for each file found
@@ -880,6 +1281,7 @@ func (f *Fs) list(ctx context.Context, directory string, recursive bool, fn list
 	for {
 		var messages []tg.MessageClass
 		err := f.pacer.Call(func() (bool, error) {
+			fs.Debugf(f, "API call: MessagesGetHistory limit=%d offsetID=%d", limit, offsetID)
 			result, err := f.tgClient.MessagesGetHistory(ctx, &tg.MessagesGetHistoryRequest{
 				Peer:     f.peer,
 				Limit:    limit,
@@ -986,6 +1388,9 @@ func (f *Fs) list(ctx context.Context, directory string, recursive bool, fn list
 				}
 			}
 
+			// Populate the in-memory cache with every file we see.
+			f.cachePut(meta.Path, meta, m.ID)
+
 			err := fn(remotePath, meta, m.ID, false)
 			if err != nil {
 				return err
@@ -995,6 +1400,14 @@ func (f *Fs) list(ctx context.Context, directory string, recursive bool, fn list
 		if len(messages) < limit {
 			break
 		}
+	}
+
+	// If we scanned the root directory (no prefix filter), mark the cache
+	// as fully built so subsequent NewObject calls can skip the scan.
+	if dirPrefix == "" {
+		f.cacheMu.Lock()
+		f.cacheBuilt = true
+		f.cacheMu.Unlock()
 	}
 
 	return nil
@@ -1099,12 +1512,34 @@ func (f *Fs) NewObject(ctx context.Context, remote string) (fs.Object, error) {
 		fullPath = path.Join(f.root, remote)
 	}
 	fullPath = f.opt.Enc.FromStandardPath(fullPath)
+
+	// Fast path: check the in-memory cache first.
+	if entry, ok := f.cacheGet(fullPath); ok {
+		return &Object{
+			fs:        f,
+			remote:    remote,
+			size:      entry.meta.Size,
+			modTime:   entry.meta.GetModTime(),
+			sha256sum: entry.meta.SHA256,
+			msgID:     entry.msgID,
+		}, nil
+	}
+
+	// If the cache has been fully built (a complete list() already ran),
+	// a cache miss means the file does not exist — no need to scan again.
+	f.cacheMu.RLock()
+	built := f.cacheBuilt
+	f.cacheMu.RUnlock()
+	if built {
+		return nil, fs.ErrorObjectNotFound
+	}
+
+	// Slow path: scan messages to find the file.
 	dir := path.Dir(fullPath)
 	if dir == "." {
 		dir = ""
 	}
 
-	// Search for the file
 	var found *Object
 
 	err := f.list(ctx, dir, false, func(remoteName string, meta *api.FileMetadata, msgID int, isDirectory bool) error {
@@ -1121,11 +1556,12 @@ func (f *Fs) NewObject(ctx context.Context, remote string) (fs.Object, error) {
 				mimeType:  "",
 				msgID:     msgID,
 			}
+			return errFound // short-circuit: stop scanning remaining messages
 		}
 		return nil
 	})
 
-	if err != nil {
+	if err != nil && err != errFound {
 		return nil, err
 	}
 	if found == nil {
@@ -1176,7 +1612,8 @@ func (f *Fs) Rmdir(ctx context.Context, dir string) error {
 	return nil
 }
 
-// Purge deletes all the files and directories for a path
+// Purge deletes all the files and directories for a path.
+// Invalidates the message cache since bulk deletions change the index.
 func (f *Fs) Purge(ctx context.Context, dir string) error {
 	fullDir := dir
 	if f.root != "" {
@@ -1212,6 +1649,10 @@ func (f *Fs) Purge(ctx context.Context, dir string) error {
 		}
 		return false, nil
 	})
+	if err == nil {
+		// Invalidate the entire cache after a bulk delete.
+		f.cacheInvalidate()
+	}
 	return err
 }
 
@@ -1232,6 +1673,7 @@ func (f *Fs) Copy(ctx context.Context, src fs.Object, remote string) (fs.Object,
 	var result tg.UpdatesClass
 	err := f.pacer.Call(func() (bool, error) {
 		var err error
+		fs.Debugf(f, "API call: MessagesForwardMessages msgID=%d", srcObj.msgID)
 		result, err = f.tgClient.MessagesForwardMessages(ctx, &tg.MessagesForwardMessagesRequest{
 			FromPeer: f.peer,
 			ToPeer:   f.peer,
@@ -1287,6 +1729,7 @@ func (f *Fs) Copy(ctx context.Context, src fs.Object, remote string) (fs.Object,
 					}
 
 					f.pacer.Call(func() (bool, error) {
+						fs.Debugf(f, "API call: MessagesEditMessage (copy caption update) msgID=%d", newMsgID)
 						_, err := f.tgClient.MessagesEditMessage(ctx, &tg.MessagesEditMessageRequest{
 							Peer: f.peer,
 							ID:   newMsgID,
@@ -1323,6 +1766,15 @@ func (f *Fs) Copy(ctx context.Context, src fs.Object, remote string) (fs.Object,
 		sha256sum: srcObj.sha256sum,
 		msgID:     newMsgID,
 	}
+
+	// Update the cache with the new copy.
+	copyMeta := &api.FileMetadata{
+		Path:   fullPath,
+		Size:   srcObj.size,
+		SHA256: srcObj.sha256sum,
+	}
+	copyMeta.SetModTime(srcObj.modTime)
+	f.cachePut(fullPath, copyMeta, newMsgID)
 
 	return dstObj, nil
 }
@@ -1399,6 +1851,7 @@ func (o *Object) SetModTime(ctx context.Context, modTime time.Time) error {
 			caption = path.Base(fullPath)
 		}
 
+		fs.Debugf(o, "API call: MessagesEditMessage (SetModTime) msgID=%d", o.msgID)
 		_, err := o.fs.tgClient.MessagesEditMessage(ctx, &tg.MessagesEditMessageRequest{
 			Peer:    o.fs.peer,
 			ID:      o.msgID,
@@ -1412,16 +1865,328 @@ func (o *Object) SetModTime(ctx context.Context, modTime time.Time) error {
 	})
 }
 
-// Open an object for read
+// startDownload launches a new UploadGetFile goroutine for the current
+// tr.offset and tr.limit values. It must be called with tr.mu held.
+//
+// Any previously running goroutine must have already been stopped (via
+// cancel()) and its pipe drained / closed before calling startDownload.
+//
+// Telegram API constraints handled here:
+//   - upload.getFile requires the Offset to be a multiple of 4 KB.
+//   - A single request must not cross a 1 MB internal storage boundary;
+//     the Limit is therefore clamped to the remainder of the current 1 MB
+//     block on every iteration.
+func (tr *telegramReader) startDownload() {
+	offset := tr.offset
+	limit := tr.limit
+
+	// 4 KB alignment: round offset down; remember how many leading bytes
+	// we must discard from the first chunk ("padding").
+	alignedOffset := (offset / 4096) * 4096
+	padding := offset - alignedOffset
+
+	fs.Debugf(tr.o, "telegramReader.startDownload: offset=%d, limit=%d, alignedOffset=%d, padding=%d",
+		offset, limit, alignedOffset, padding)
+
+	inputLocation := &tg.InputDocumentFileLocation{
+		ID:            tr.doc.ID,
+		AccessHash:    tr.doc.AccessHash,
+		FileReference: tr.doc.FileReference,
+	}
+
+	// Create a child context so this goroutine can be cancelled independently.
+	dlCtx, cancel := context.WithCancel(tr.ctx)
+	tr.cancel = cancel
+
+	pr, pw := io.Pipe()
+	tr.pr = pr
+	tr.pw = pw
+
+	// Use the DC-aware client so transfers are routed to the file's storage DC.
+	// If the pool is not yet initialized fall back to the default client.
+	dcClient := tr.o.fs.tgClient
+	if tr.o.fs.pool != nil {
+		dcClient = tr.o.fs.pool.clientFor(dlCtx, tr.doc.DCID)
+	}
+
+	// Wrap in a takeout session if one is active, giving higher rate limits.
+	// The takeout middleware wraps every RPC call in InvokeWithTakeoutRequest.
+	if tr.o.fs.takeoutID != 0 {
+		takeoutID := tr.o.fs.takeoutID
+		dcClient = tg.NewClient(takeoutInvoker{
+			inner:     dcClient.Invoker(),
+			takeoutID: takeoutID,
+		})
+	}
+
+	// For full sequential downloads (offset==0, limit==-1) use gotd's
+	// downloader.Downloader.Parallel() for multi-threaded chunk fetching.
+	if offset == 0 && limit < 0 && tr.o.size > 0 {
+		numThreads := bestThreads(int(tr.o.size), tr.o.fs.opt.Threads)
+		fs.Debugf(tr.o, "telegramReader: parallel download (dc=%d, threads=%d)", tr.doc.DCID, numThreads)
+
+		go func() {
+			// pipeWriterAt bridges io.WriterAt -> sequential pipe writes.
+			// gotd writes chunks in offset order when called sequentially here.
+			_, err := downloader.NewDownloader().
+				WithPartSize(maxPartSizeDownload).
+				Download(dcClient, inputLocation).
+				WithThreads(numThreads).
+				Stream(dlCtx, pw)
+			if err != nil {
+				pw.CloseWithError(err)
+				return
+			}
+			pw.Close()
+		}()
+		return
+	}
+
+	// For partial/range downloads we fall back to the manual sequential loop.
+	go func() {
+		defer pw.Close()
+		var written int64
+
+		req := &tg.UploadGetFileRequest{
+			Location: inputLocation,
+			Offset:   alignedOffset,
+			Precise:  true, // only requires 4 KB alignment, not the default 1 MB
+		}
+
+		for {
+			// Check for cancellation before issuing the next RPC call.
+			select {
+			case <-dlCtx.Done():
+				pw.CloseWithError(dlCtx.Err())
+				return
+			default:
+			}
+
+			// Clamp the request limit so it does not cross the next 1 MB boundary.
+			// Telegram enforces that a single upload.getFile call stays within the
+			// same 1 MB storage block.
+			const maxChunkSize = 1024 * 1024
+			req.Limit = maxChunkSize - int(req.Offset%maxChunkSize)
+
+			var chunk tg.UploadFileClass
+			err := tr.o.fs.pacer.Call(func() (bool, error) {
+				var err error
+				fs.Debugf(tr.o, "telegramReader: downloading chunk offset=%d limit=%d", req.Offset, req.Limit)
+				chunk, err = dcClient.UploadGetFile(dlCtx, req)
+				if err != nil {
+					fs.Debugf(tr.o, "telegramReader: chunk download failed: %v", err)
+					return shouldRetry(err), err
+				}
+				return false, nil
+			})
+			if err != nil {
+				pw.CloseWithError(err)
+				return
+			}
+
+			fileChunk, ok := chunk.(*tg.UploadFile)
+			if !ok {
+				pw.CloseWithError(errors.New("unexpected chunk type from UploadGetFile"))
+				return
+			}
+
+			data := fileChunk.Bytes
+			fs.Debugf(tr.o, "telegramReader: received %d bytes (tgOffset=%d)", len(data), req.Offset)
+
+			// Advance Telegram offset by the actual number of raw bytes received,
+			// BEFORE we trim padding or apply the caller's limit.
+			req.Offset += int64(len(data))
+
+			// Discard leading padding bytes produced by 4 KB downward alignment.
+			if padding > 0 {
+				if int64(len(data)) <= padding {
+					// Entire chunk is padding; discard and keep going.
+					padding -= int64(len(data))
+					continue
+				}
+				data = data[padding:]
+				padding = 0
+			}
+
+			// Clamp to the caller's requested limit.
+			if limit > 0 && written+int64(len(data)) > limit {
+				data = data[:limit-written]
+			}
+
+			if len(data) == 0 {
+				// If Telegram returned an empty chunk it means EOF.
+				if len(fileChunk.Bytes) == 0 {
+					fs.Debugf(tr.o, "telegramReader: empty chunk — EOF")
+					break
+				}
+				// Non-empty raw chunk was fully consumed as padding; continue.
+				continue
+			}
+
+			n, err := pw.Write(data)
+			if err != nil {
+				// The reader end was closed (e.g. by RangeSeek or Close).
+				fs.Debugf(tr.o, "telegramReader: pipe write failed: %v", err)
+				return
+			}
+
+			written += int64(n)
+			fs.Debugf(tr.o, "telegramReader: wrote %d bytes (total=%d)", n, written)
+
+			if limit > 0 && written >= limit {
+				fs.Debugf(tr.o, "telegramReader: limit reached (%d)", limit)
+				break
+			}
+
+			// A short chunk means the server has no more data (EOF).
+			if len(fileChunk.Bytes) < req.Limit {
+				fs.Debugf(tr.o, "telegramReader: short chunk (%d < %d) — EOF", len(fileChunk.Bytes), req.Limit)
+				break
+			}
+		}
+	}()
+}
+
+// stopDownload cancels the running download goroutine and closes both ends of
+// the pipe so the goroutine unblocks if it is currently blocked on pw.Write.
+// Must be called with tr.mu held.
+func (tr *telegramReader) stopDownload() {
+	if tr.cancel != nil {
+		tr.cancel()
+		tr.cancel = nil
+	}
+	if tr.pw != nil {
+		_ = tr.pw.CloseWithError(context.Canceled)
+		tr.pw = nil
+	}
+	if tr.pr != nil {
+		_ = tr.pr.CloseWithError(context.Canceled)
+		tr.pr = nil
+	}
+}
+
+// Read implements io.Reader. It starts the download lazily on the first call
+// after Open or RangeSeek, then delegates directly to the pipe reader.
+func (tr *telegramReader) Read(p []byte) (int, error) {
+	tr.mu.Lock()
+	if tr.closed {
+		tr.mu.Unlock()
+		return 0, errors.New("telegramReader: read on closed reader")
+	}
+	if tr.pr == nil {
+		// Lazy start: first Read after Open or RangeSeek.
+		tr.startDownload()
+	}
+	pr := tr.pr
+	tr.mu.Unlock()
+
+	// Read outside the lock so the download goroutine can make progress.
+	return pr.Read(p)
+}
+
+// Close implements io.Closer. It stops any running download goroutine and
+// frees associated resources.
+func (tr *telegramReader) Close() error {
+	tr.mu.Lock()
+	defer tr.mu.Unlock()
+
+	if tr.closed {
+		return nil
+	}
+	tr.closed = true
+	tr.stopDownload()
+	return nil
+}
+
+// RangeSeek implements fs.RangeSeeker. It allows the VFS chunkedreader to
+// reposition the stream without calling Object.Open() again, avoiding the
+// MessagesGetMessages round-trip on every seek.
+//
+// whence must be io.SeekStart; io.SeekCurrent and io.SeekEnd are supported
+// when the object size is known. A length of < 0 means "read until EOF".
+func (tr *telegramReader) RangeSeek(ctx context.Context, offset int64, whence int, length int64) (int64, error) {
+	tr.mu.Lock()
+	defer tr.mu.Unlock()
+
+	if tr.closed {
+		return 0, errors.New("telegramReader: RangeSeek on closed reader")
+	}
+
+	size := tr.o.size
+
+	// Resolve absolute position.
+	var absOffset int64
+	switch whence {
+	case io.SeekStart:
+		absOffset = offset
+	case io.SeekCurrent:
+		absOffset = tr.offset + offset
+	case io.SeekEnd:
+		if size < 0 {
+			return 0, errors.New("telegramReader: SeekEnd not supported for unknown-size object")
+		}
+		absOffset = size + offset
+	default:
+		return 0, fmt.Errorf("telegramReader: invalid whence value %d", whence)
+	}
+
+	if absOffset < 0 {
+		return 0, fmt.Errorf("telegramReader: seek to negative offset %d", absOffset)
+	}
+	if size >= 0 && absOffset > size {
+		absOffset = size
+	}
+
+	fs.Debugf(tr.o, "telegramReader.RangeSeek: offset=%d whence=%d length=%d → absOffset=%d",
+		offset, whence, length, absOffset)
+
+	// Cancel the current download goroutine immediately.
+	tr.stopDownload()
+
+	// Update state; the new download goroutine will be started lazily on the
+	// next Read call (matching the pattern used by chunkedreader/sequential.go).
+	tr.offset = absOffset
+	tr.limit = length
+
+	return absOffset, nil
+}
+
+// Open an object for read.
+//
+// The returned io.ReadCloser also implements fs.RangeSeeker so that the VFS
+// chunkedreader can seek within the stream without reopening it.
 func (o *Object) Open(ctx context.Context, options ...fs.OpenOption) (io.ReadCloser, error) {
 	if o.msgID == 0 {
 		return nil, errors.New("can't open: object not fully initialized")
 	}
 
-	// Get the message to extract the document
-	var doc *tg.Document
+	// Normalise RangeOption/SeekOption values:
+	//   • converts end-relative ranges (Start < 0) to absolute byte offsets
+	//   • replaces out-of-bounds ranges with NullOption on zero-size objects
+	fs.FixRangeOption(options, o.size)
 
+	// Parse the (now-normalised) options.
+	var offset, limit int64 = 0, -1
+	for _, option := range options {
+		switch op := option.(type) {
+		case *fs.RangeOption:
+			offset, limit = op.Decode(o.size)
+		case *fs.SeekOption:
+			offset = op.Offset
+		default:
+			if option.Mandatory() {
+				fs.Logf(o, "Unsupported mandatory option: %v", option)
+			}
+		}
+	}
+
+	fs.Debugf(o, "Open: offset=%d, limit=%d", offset, limit)
+
+	// Fetch the document reference once; it is cached in telegramReader and
+	// reused across all subsequent RangeSeek calls without extra RTTs.
+	var doc *tg.Document
 	err := o.fs.pacer.Call(func() (bool, error) {
+		fs.Debugf(o, "API call: getMessages (Open) msgID=%d", o.msgID)
 		msgs, err := o.fs.getMessages(ctx, []int{o.msgID})
 		if err != nil {
 			return shouldRetry(err), err
@@ -1436,7 +2201,7 @@ func (o *Object) Open(ctx context.Context, options ...fs.OpenOption) (io.ReadClo
 		case *tg.MessagesChannelMessages:
 			messages = result.Messages
 		default:
-			return false, errors.New("unexpected response type")
+			return false, errors.New("unexpected MessagesGetMessages response type")
 		}
 
 		for _, msg := range messages {
@@ -1444,22 +2209,18 @@ func (o *Object) Open(ctx context.Context, options ...fs.OpenOption) (io.ReadClo
 			if !ok {
 				continue
 			}
-
 			media, ok := m.GetMedia()
 			if !ok {
 				continue
 			}
-
 			mediaDoc, ok := media.(*tg.MessageMediaDocument)
 			if !ok {
 				continue
 			}
-
 			d, ok := mediaDoc.Document.(*tg.Document)
 			if !ok {
 				continue
 			}
-
 			doc = d
 			return false, nil
 		}
@@ -1470,135 +2231,16 @@ func (o *Object) Open(ctx context.Context, options ...fs.OpenOption) (io.ReadClo
 		return nil, err
 	}
 
-	// Handle range requests
-	var offset, limit int64
-	for _, option := range options {
-		switch op := option.(type) {
-		case *fs.RangeOption:
-			offset = op.Start
-			if op.End >= 0 {
-				limit = op.End - op.Start + 1
-			}
-		case *fs.SeekOption:
-			offset = op.Offset
-		}
+	tr := &telegramReader{
+		ctx:    ctx,
+		o:      o,
+		doc:    doc,
+		offset: offset,
+		limit:  limit,
 	}
-
-	// Telegram's upload.getFile requires offset and limit to be multiples of 4KB.
-	alignedOffset := (offset / 4096) * 4096
-	padding := offset - alignedOffset
-
-	fs.Debugf(o, "Open: offset=%d, limit=%d, alignedOffset=%d, padding=%d", offset, limit, alignedOffset, padding)
-
-	// Create input file location for download
-	inputLocation := &tg.InputDocumentFileLocation{
-		ID:            doc.ID,
-		AccessHash:    doc.AccessHash,
-		FileReference: doc.FileReference,
-	}
-
-	pr, pw := io.Pipe()
-
-	go func() {
-		defer pw.Close()
-		var written int64
-
-		// We use UploadGetFile directly to support ranges/offsets
-		req := &tg.UploadGetFileRequest{
-			Location: inputLocation,
-			Offset:   alignedOffset,
-			Precise:  true, // Relax server-side checks to only require 4KB alignment
-		}
-
-		for {
-			// Telegram stores files in 1MB chunks internally and enforces that a single
-			// request CANNOT cross a 1MB boundary. Since rclone makes random range seeks
-			// to arbitrary 4KB-aligned offsets, we must clamp the Limit so it doesn't
-			// extend past the next 1MB boundary.
-			const maxChunkSize = 1024 * 1024
-			req.Limit = maxChunkSize - int(req.Offset%maxChunkSize)
-
-			var chunk tg.UploadFileClass
-			err := o.fs.pacer.Call(func() (bool, error) {
-				var err error
-				fs.Debugf(o, "Downloading chunk: offset=%d, limit=%d, precise=%v", req.Offset, req.Limit, req.Precise)
-				chunk, err = o.fs.tgClient.UploadGetFile(ctx, req)
-				if err != nil {
-					fs.Debugf(o, "Download chunk failed: %v", err)
-					return shouldRetry(err), err
-				}
-				return false, nil
-			})
-
-			if err != nil {
-				pw.CloseWithError(err)
-				return
-			}
-
-			fileChunk, ok := chunk.(*tg.UploadFile)
-			if !ok {
-				pw.CloseWithError(errors.New("unexpected chunk type"))
-				return
-			}
-
-			bytes := fileChunk.Bytes
-			fs.Debugf(o, "Received %d bytes from Telegram (offset=%d)", len(bytes), req.Offset)
-
-			// Increment Telegram offset by the actual amount received BEFORE trimming
-			req.Offset += int64(len(bytes))
-
-			// Handle initial padding (rounding down the offset)
-			if padding > 0 {
-				fs.Debugf(o, "Handling padding: received=%d, padding=%d", len(bytes), padding)
-				if int64(len(bytes)) <= padding {
-					padding -= int64(len(bytes))
-					fs.Debugf(o, "Padding fully consumes chunk. Remaining padding=%d", padding)
-					continue
-				}
-				bytes = bytes[padding:]
-				fs.Debugf(o, "Padding partially consumes chunk. Remaining bytes=%d", len(bytes))
-				padding = 0
-			}
-
-			// Adjust bytes exactly to limit if set
-			if limit > 0 && written+int64(len(bytes)) > limit {
-				bytes = bytes[:limit-written]
-			}
-
-			if len(bytes) == 0 {
-				// We might have more if we just skipped padding and len(bytes) == padding
-				// but req.Offset was incremented.
-				// If the chunk from Telegram was empty, we are done.
-				if len(fileChunk.Bytes) == 0 {
-					fs.Debugf(o, "Breaking download loop: received empty chunk from Telegram")
-					break
-				}
-				continue
-			}
-
-			n, err := pw.Write(bytes)
-			if err != nil {
-				fs.Debugf(o, "Pipe write failed: %v", err)
-				return
-			}
-
-			written += int64(n)
-			fs.Debugf(o, "Wrote %d bytes to pipe (total written=%d)", n, written)
-
-			if limit > 0 && written >= limit {
-				fs.Debugf(o, "Breaking download loop: reached limit (written=%d, limit=%d)", written, limit)
-				break
-			}
-
-			// If we received less than we asked for, it's the end of the file
-			if len(fileChunk.Bytes) < req.Limit {
-				fs.Debugf(o, "Breaking download loop: received less than requested (received=%d, requested=%d)", len(fileChunk.Bytes), req.Limit)
-				break
-			}
-		}
-	}()
-
-	return pr, nil
+	// pr is intentionally left nil here; startDownload is called lazily on
+	// the first Read (or can be triggered immediately by the caller via Open).
+	return tr, nil
 }
 
 // Update the object with the contents of the io.Reader, modTime and size
@@ -1657,6 +2299,7 @@ func (o *Object) Update(ctx context.Context, in io.Reader, src fs.ObjectInfo, op
 			}
 
 			err = o.fs.pacer.Call(func() (bool, error) {
+				fs.Debugf(o, "API call: UploadSaveBigFilePart part=%d/%d", i, totalParts)
 				_, err := o.fs.tgClient.UploadSaveBigFilePart(ctx, &tg.UploadSaveBigFilePartRequest{
 					FileID:         fileID,
 					FilePart:       i,
@@ -1680,7 +2323,7 @@ func (o *Object) Update(ctx context.Context, in io.Reader, src fs.ObjectInfo, op
 	} else if size < 0 {
 		// Fallback for unknown size: buffer in memory
 		// Use a fresh uploader to avoid any shared state issues.
-		up := uploader.NewUploader(o.fs.tgClient).WithPartSize(partSize)
+		up := uploader.NewUploader(o.fs.tgClient).WithPartSize(partSize).WithThreads(o.fs.opt.Threads)
 
 		fs.Debugf(o, "Starting upload of %q (unknown size, buffering)", fullPath)
 		data, err = io.ReadAll(in)
@@ -1706,8 +2349,9 @@ func (o *Object) Update(ctx context.Context, in io.Reader, src fs.ObjectInfo, op
 			return nil
 		}
 
-		up := uploader.NewUploader(o.fs.tgClient).WithPartSize(partSize)
-		fs.Debugf(o, "Starting streaming upload of %q (size=%d, partSize=%d)", fullPath, size, partSize)
+		numThreads := bestThreads(int(size), o.fs.opt.Threads)
+		up := uploader.NewUploader(o.fs.tgClient).WithPartSize(partSize).WithThreads(numThreads)
+		fs.Debugf(o, "Starting streaming upload of %q (size=%d, partSize=%d, threads=%d)", fullPath, size, partSize, numThreads)
 
 		h := sha256.New()
 		tr := io.TeeReader(in, h)
@@ -1817,6 +2461,9 @@ func (o *Object) Update(ctx context.Context, in io.Reader, src fs.ObjectInfo, op
 	o.mimeType = mimeType
 	o.sha256sum = sha256Hash
 
+	// Update the cache with the new message entry.
+	o.fs.cachePut(fullPath, meta, o.msgID)
+
 	return nil
 }
 
@@ -1826,13 +2473,24 @@ func (o *Object) Remove(ctx context.Context) error {
 		return errors.New("can't remove: object not fully initialized")
 	}
 
-	return o.fs.pacer.Call(func() (bool, error) {
+	err := o.fs.pacer.Call(func() (bool, error) {
+		fs.Debugf(o, "API call: deleteMessages (Remove) msgID=%d", o.msgID)
 		err := o.fs.deleteMessages(ctx, []int{o.msgID})
 		if err != nil {
 			return shouldRetry(err), err
 		}
 		return false, nil
 	})
+	if err == nil {
+		// Remove the deleted file from the cache.
+		fullPath := o.remote
+		if o.fs.root != "" {
+			fullPath = path.Join(o.fs.root, o.remote)
+		}
+		fullPath = o.fs.opt.Enc.FromStandardPath(fullPath)
+		o.fs.cacheDelete(fullPath)
+	}
+	return err
 }
 
 // MimeType of an Object if known, "" otherwise
@@ -1855,4 +2513,10 @@ var (
 	_ fs.Object      = &Object{}
 	_ fs.MimeTyper   = &Object{}
 	_ fs.IDer        = &Object{}
+
+	// telegramReader must satisfy io.ReadCloser and fs.RangeSeeker so that the
+	// VFS chunkedreader (fs/chunkedreader/sequential.go) can call RangeSeek
+	// directly instead of reopening the object on every seek.
+	_ io.ReadCloser  = &telegramReader{}
+	_ fs.RangeSeeker = &telegramReader{}
 )

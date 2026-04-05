@@ -41,6 +41,15 @@ type Features struct {
 	ChunkWriterDoesntSeek    bool // set if the chunk writer doesn't need to read the data more than once
 	DoubleSlash              bool // set if backend supports double slashes in paths
 
+	// MaxReadChunkSize is a hint to the VFS about the maximum useful chunk size for
+	// sequential reads from this backend. When non-zero, the VFS will cap
+	// --vfs-read-chunk-size to this value (unless the user explicitly set a smaller one).
+	// This prevents the VFS from opening overly large ranges that cause unnecessary
+	// network traffic. For example, Telegram's upload.getFile API operates in 1 MiB
+	// blocks, so requesting 128 MiB chunks causes excessive pre-fetching with no
+	// benefit. Backends should set this to their natural transfer unit.
+	MaxReadChunkSize SizeSuffix
+
 	// Purge all files in the directory specified
 	//
 	// Implement this if you have a way of deleting all the files
